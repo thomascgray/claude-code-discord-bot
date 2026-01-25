@@ -11,6 +11,7 @@ export class ClaudeManager {
   private channelMessages = new Map<string, any>();
   private channelToolCalls = new Map<string, Map<string, { message: any, toolId: string }>>();
   private channelNames = new Map<string, string>();
+  private channelLastTextMessage = new Map<string, string>(); // Track last text to avoid duplicates
   private channelProcesses = new Map<
     string,
     {
@@ -295,8 +296,11 @@ export class ClaudeManager {
           .setTitle("💬 Claude")
           .setDescription(content)
           .setColor(0x7289DA); // Discord blurple
-        
+
         await channel.send({ embeds: [assistantEmbed] });
+
+        // Track last text message to avoid duplicate in session complete
+        this.channelLastTextMessage.set(channelId, content.trim());
       }
       
       // If there are tool uses, send a message for each tool
@@ -403,13 +407,30 @@ export class ClaudeManager {
     const resultEmbed = new EmbedBuilder();
 
     if (parsed.subtype === "success") {
-      let description = "result" in parsed ? parsed.result : "Task completed";
-      description += `\n\n*Completed in ${parsed.num_turns} turns*`;
-      
-      resultEmbed
-        .setTitle("✅ Session Complete")
-        .setDescription(description)
-        .setColor(0x00FF00); // Green for success
+      const resultText = "result" in parsed ? parsed.result : "Task completed";
+      const lastMessage = this.channelLastTextMessage.get(channelId) || "";
+
+      // Check if result is same as last message to avoid duplication
+      const isDuplicate = resultText.trim() === lastMessage.trim();
+
+      if (isDuplicate) {
+        // Just show brief completion without repeating content
+        resultEmbed
+          .setTitle("✅ Session Complete")
+          .setDescription(`*Completed in ${parsed.num_turns} turns*`)
+          .setColor(0x00FF00);
+      } else {
+        // Show result if it's different from last message
+        let description = resultText;
+        description += `\n\n*Completed in ${parsed.num_turns} turns*`;
+        resultEmbed
+          .setTitle("✅ Session Complete")
+          .setDescription(description)
+          .setColor(0x00FF00);
+      }
+
+      // Clean up tracking
+      this.channelLastTextMessage.delete(channelId);
     } else {
       resultEmbed
         .setTitle("❌ Session Failed")

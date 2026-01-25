@@ -21,10 +21,7 @@ export function buildClaudeCommand(
   discordContext?: DiscordContext
 ): string {
   const escapedPrompt = escapeShellString(prompt);
-  
-  // Create session-specific MCP config in /tmp
-  const sessionMcpConfigPath = createSessionMcpConfig(discordContext);
-  
+
   const commandParts = [
     `cd ${workingDir}`,
     "&&",
@@ -36,14 +33,10 @@ export function buildClaudeCommand(
     "-p",
     escapedPrompt,
     "--verbose",
+    // Pre-approve common tools since only ALLOWED_USER_ID can trigger the bot
+    "--allowedTools",
+    "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task",
   ];
-
-  // Add session-specific MCP configuration
-  commandParts.push("--mcp-config", sessionMcpConfigPath);
-  commandParts.push("--permission-prompt-tool", "mcp__discord-permissions__approve_tool");
-  
-  // Add allowed tools - we'll let the MCP server handle permissions
-  commandParts.push("--allowedTools", "mcp__discord-permissions");
 
   if (sessionId) {
     commandParts.splice(3, 0, "--resume", sessionId);
