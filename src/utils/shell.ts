@@ -14,11 +14,25 @@ export interface DiscordContext {
   messageId?: string;
 }
 
+export const DEFAULT_MODEL = "sonnet";
+const MODEL_PREFIX = /^\s*#(opus|sonnet|haiku)\b\s*/i;
+
+/**
+ * Strip an optional leading model override like "#opus" from a message.
+ * Returns the model alias (lowercased) if one was given, and the remaining prompt.
+ */
+export function parseModelPrefix(text: string): { model?: string; prompt: string } {
+  const match = text.match(MODEL_PREFIX);
+  if (!match) return { prompt: text };
+  return { model: match[1]!.toLowerCase(), prompt: text.slice(match[0].length) };
+}
+
 export function buildClaudeCommand(
   workingDir: string,
   prompt: string,
   sessionId?: string,
-  discordContext?: DiscordContext
+  discordContext?: DiscordContext,
+  model: string = DEFAULT_MODEL
 ): string {
   const escapedPrompt = escapeShellString(prompt);
 
@@ -29,7 +43,7 @@ export function buildClaudeCommand(
     "--output-format",
     "stream-json",
     "--model",
-    "sonnet",
+    model,
     "-p",
     escapedPrompt,
     "--verbose",

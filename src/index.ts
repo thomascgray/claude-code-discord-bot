@@ -2,9 +2,17 @@ import { DiscordBot } from './bot/client.js';
 import { ClaudeManager } from './claude/manager.js';
 import { validateConfig } from './utils/config.js';
 import { MCPPermissionServer } from './mcp/server.js';
+import { cleanupOldAttachments } from './utils/attachments.js';
 
 async function main() {
   const config = validateConfig();
+
+  // Sweep stale Discord attachment dirs (>7 days old) on startup
+  try {
+    cleanupOldAttachments(config.baseFolder);
+  } catch (error) {
+    console.error('Error during attachment cleanup:', error);
+  }
   
   // Start MCP Permission Server
   const mcpPort = parseInt(process.env.MCP_SERVER_PORT || '3001');

@@ -6,6 +6,8 @@ import {
 import type { ClaudeManager } from '../claude/manager.js';
 import { CommandHandler } from './commands.js';
 import type { MCPPermissionServer } from '../mcp/server.js';
+import { downloadAttachments } from '../utils/attachments.js';
+import { parseModelPrefix } from '../utils/shell.js';
 
 export class DiscordBot {
   public client: Client; // Make public so MCP server can access it
@@ -115,6 +117,13 @@ export class DiscordBot {
       return;
     }
     
+    // Optional per-message model override, e.g. "#opus what's using all the RAM?"
+    const { model, prompt: userPrompt } = parseModelPrefix(message.content);
+    if (model && !userPrompt.trim() && message.attachments.size === 0) {
+      await message.channel.send(`Add your question after \`#${model}\`, e.g. \`#${model} what's using all the RAM?\``);
+      return;
+    }
+
     const sessionId = this.claudeManager.getSessionId(channelId);
 
     console.log(`Received message in channel: ${channelName} (${channelId})`);
@@ -152,9 +161,28 @@ export class DiscordBot {
         messageId: message.id,
       };
 
+      // Download any Discord attachments into the channel's working dir and
+      // append their paths to the prompt so Claude can Read them.
+      let promptForClaude = userPrompt;
+      if (message.attachments && message.attachments.size > 0) {
+        const workingDir = this.claudeManager.getWorkingDir(channelName);
+        const attachmentPaths = await downloadAttachments(message, workingDir);
+        if (attachmentPaths.length > 0) {
+          const fileList = attachmentPaths.map((p) => `- ${p}`).join("\n");
+          promptForClaude =
+            `${userPrompt}\n\nFiles attached to this Discord message (paths relative to working dir):\n${fileList}`.trim();
+
+          const attachmentEmbed = new EmbedBuilder()
+            .setTitle(`📎 ${attachmentPaths.length} file(s) attached`)
+            .setDescription(attachmentPaths.map((p) => `\`${p}\``).join("\n"))
+            .setColor(0x95a5a6);
+          await message.channel.send({ embeds: [attachmentEmbed] });
+        }
+      }
+
       // Reserve the channel and run Claude Code
       this.claudeManager.reserveChannel(channelId, sessionId, reply);
-      await this.claudeManager.runClaudeCode(channelId, channelName, message.content, sessionId, discordContext);
+      await this.claudeManager.runClaudeCode(channelId, channelName, promptForClaude, sessionId, discordContext, model);
     } catch (error) {
       console.error("Error running Claude Code:", error);
       

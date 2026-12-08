@@ -27,6 +27,10 @@ export class ClaudeManager {
     this.db.cleanupOldSessions();
   }
 
+  getWorkingDir(channelName: string): string {
+    return path.join(this.baseFolder, channelName);
+  }
+
   hasActiveProcess(channelId: string): boolean {
     return this.channelProcesses.has(channelId);
   }
@@ -84,7 +88,8 @@ export class ClaudeManager {
     channelName: string,
     prompt: string,
     sessionId?: string,
-    discordContext?: DiscordContext
+    discordContext?: DiscordContext,
+    model?: string
   ): Promise<void> {
     // Store the channel name for path replacement
     this.channelNames.set(channelId, channelName);
@@ -96,7 +101,7 @@ export class ClaudeManager {
       throw new Error(`Working directory does not exist: ${workingDir}`);
     }
 
-    const commandString = buildClaudeCommand(workingDir, prompt, sessionId, discordContext);
+    const commandString = buildClaudeCommand(workingDir, prompt, sessionId, discordContext, model);
     console.log(`Running command: ${commandString}`);
 
     const claude = spawn("/bin/bash", ["-c", commandString], {
