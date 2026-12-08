@@ -49,7 +49,7 @@ describe('ClaudeManager', () => {
     });
 
     it('should return true when active process exists', () => {
-      manager.reserveChannel('channel-1', undefined, {});
+      manager.reserveChannel('channel-1', undefined, {} as any);
       expect(manager.hasActiveProcess('channel-1')).toBe(true);
     });
   });
@@ -57,7 +57,7 @@ describe('ClaudeManager', () => {
   describe('killActiveProcess', () => {
     it('should kill process when it exists', () => {
       const mockProcess = { kill: vi.fn() };
-      manager.reserveChannel('channel-1', undefined, {});
+      manager.reserveChannel('channel-1', undefined, {} as any);
       
       // Simulate setting the process
       const channelProcesses = (manager as any).channelProcesses;
@@ -79,33 +79,32 @@ describe('ClaudeManager', () => {
   });
 
   describe('clearSession', () => {
-    it('should clear all session data', () => {
-      manager.reserveChannel('channel-1', 'session-1', {});
-      manager.setDiscordMessage('channel-1', { edit: vi.fn() });
-      
+    it('should stop the run, report it, and clear the saved session', () => {
+      const output = { fail: vi.fn() } as any;
+      manager.reserveChannel('channel-1', 'session-1', output);
+
       manager.clearSession('channel-1');
-      
+
+      expect(output.fail).toHaveBeenCalled();
       expect(manager.hasActiveProcess('channel-1')).toBe(false);
       expect(mockDb.clearSession).toHaveBeenCalledWith('channel-1');
     });
   });
 
-  describe('setDiscordMessage', () => {
-    it('should set discord message and initialize responses', () => {
-      const mockMessage = { edit: vi.fn() };
-      manager.setDiscordMessage('channel-1', mockMessage);
-      
-      const channelMessages = (manager as any).channelMessages;
-      const channelResponses = (manager as any).channelResponses;
-      
-      expect(channelMessages.get('channel-1')).toBe(mockMessage);
-      expect(channelResponses.get('channel-1')).toEqual({ embeds: [], textContent: "" });
+  describe('releaseChannel', () => {
+    it('should free the channel but keep the saved session', () => {
+      manager.reserveChannel('channel-1', 'session-1', {} as any);
+
+      manager.releaseChannel('channel-1');
+
+      expect(manager.hasActiveProcess('channel-1')).toBe(false);
+      expect(mockDb.clearSession).not.toHaveBeenCalled();
     });
   });
 
   describe('reserveChannel', () => {
     it('should reserve channel without existing process', () => {
-      const mockMessage = { edit: vi.fn() };
+      const mockMessage = { edit: vi.fn() } as any;
       manager.reserveChannel('channel-1', 'session-1', mockMessage);
       
       expect(manager.hasActiveProcess('channel-1')).toBe(true);
@@ -115,7 +114,7 @@ describe('ClaudeManager', () => {
 
     it('should kill existing process when reserving channel', () => {
       const mockExistingProcess = { kill: vi.fn() };
-      const mockMessage = { edit: vi.fn() };
+      const mockMessage = { edit: vi.fn() } as any;
       
       manager.reserveChannel('channel-1', undefined, mockMessage);
       const channelProcesses = (manager as any).channelProcesses;
@@ -152,7 +151,7 @@ describe('ClaudeManager', () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
       
       await expect(
-        manager.runClaudeCode('channel-1', 'test-channel', 'test prompt')
+        manager.runClaudeCode('channel-1', 'test-channel', 'test prompt', undefined, { start: vi.fn() } as any)
       ).rejects.toThrow('Working directory does not exist: /test/base/test-channel');
     });
 
@@ -172,11 +171,11 @@ describe('ClaudeManager', () => {
       const { spawn } = await import('child_process');
       vi.mocked(spawn).mockReturnValue(mockProcess as any);
       
-      manager.reserveChannel('channel-1', undefined, {});
+      manager.reserveChannel('channel-1', undefined, {} as any);
       
       // Start the process and immediately resolve to avoid hanging
       try {
-        await manager.runClaudeCode('channel-1', 'test-channel', 'test prompt');
+        await manager.runClaudeCode('channel-1', 'test-channel', 'test prompt', undefined, { start: vi.fn() } as any);
       } catch (error) {
         // Expected to fail due to mocking, just checking setup
       }

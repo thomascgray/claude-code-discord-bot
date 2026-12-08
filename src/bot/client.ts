@@ -1,13 +1,13 @@
 import {
   Client,
   GatewayIntentBits,
-  EmbedBuilder,
 } from "discord.js";
 import type { ClaudeManager } from '../claude/manager.js';
 import { CommandHandler } from './commands.js';
 import type { MCPPermissionServer } from '../mcp/server.js';
 import { downloadAttachments } from '../utils/attachments.js';
 import { parseModelPrefix } from '../utils/shell.js';
+import { RunOutput } from '../claude/output.js';
 
 export class DiscordBot {
   public client: Client; // Make public so MCP server can access it
@@ -130,30 +130,20 @@ export class DiscordBot {
     console.log(`Message content: ${message.content}`);
     console.log(`Existing session ID: ${sessionId || "none"}`);
 
-    try {
-      // Check if we have an existing session
-      const isNewSession = !sessionId;
-      
-      // Create status embed
-      const statusEmbed = new EmbedBuilder()
-        .setColor(0xFFD700); // Yellow for startup
-      
-      if (isNewSession) {
-        statusEmbed
-          .setTitle("🆕 Starting New Session")
-          .setDescription("Initializing Claude Code...");
-      } else {
-        statusEmbed
-          .setTitle("🔄 Continuing Session")
-          .setDescription(`**Session ID:** ${sessionId}\nResuming Claude Code...`);
-      }
-      
-      // Create initial Discord message
-      const reply = await message.channel.send({ embeds: [statusEmbed] });
-      console.log("Created Discord message:", reply.id);
-      this.claudeManager.setDiscordMessage(channelId, reply);
+    const workingDir = this.claudeManager.getWorkingDir(channelName);
+    const output = new RunOutput({
+      channel: message.channel,
+      userMessage: message,
+      threadName: userPrompt || "Claude",
+      model,
+      isNewSession: !sessionId,
+      workingDir,
+    });
 
-      // Create Discord context for MCP server
+    // Reserve the channel straight away so a second message can't start a parallel run.
+    this.claudeManager.reserveChannel(channelId, sessionId, output);
+
+    try {
       const discordContext = {
         channelId: channelId,
         channelName: channelName,
@@ -165,36 +155,23 @@ export class DiscordBot {
       // append their paths to the prompt so Claude can Read them.
       let promptForClaude = userPrompt;
       if (message.attachments && message.attachments.size > 0) {
-        const workingDir = this.claudeManager.getWorkingDir(channelName);
         const attachmentPaths = await downloadAttachments(message, workingDir);
         if (attachmentPaths.length > 0) {
           const fileList = attachmentPaths.map((p) => `- ${p}`).join("\n");
           promptForClaude =
             `${userPrompt}\n\nFiles attached to this Discord message (paths relative to working dir):\n${fileList}`.trim();
-
-          const attachmentEmbed = new EmbedBuilder()
-            .setTitle(`📎 ${attachmentPaths.length} file(s) attached`)
-            .setDescription(attachmentPaths.map((p) => `\`${p}\``).join("\n"))
-            .setColor(0x95a5a6);
-          await message.channel.send({ embeds: [attachmentEmbed] });
+          output.addInfo(`📎 ${attachmentPaths.map((p) => `\`${p}\``).join(", ")}`);
         }
       }
 
-      // Reserve the channel and run Claude Code
-      this.claudeManager.reserveChannel(channelId, sessionId, reply);
-      await this.claudeManager.runClaudeCode(channelId, channelName, promptForClaude, sessionId, discordContext, model);
+      await this.claudeManager.runClaudeCode(
+        channelId, channelName, promptForClaude, sessionId, output, discordContext, model
+      );
     } catch (error) {
       console.error("Error running Claude Code:", error);
-      
-      // Clean up on error
-      this.claudeManager.clearSession(channelId);
-      
       const errorMessage = error instanceof Error ? error.message : String(error);
-      try {
-        await message.channel.send(`Error: ${errorMessage}`);
-      } catch (sendError) {
-        console.error("Failed to send error message:", sendError);
-      }
+      this.claudeManager.releaseChannel(channelId);
+      await output.fail(errorMessage);
     }
   }
 

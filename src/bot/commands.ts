@@ -1,4 +1,5 @@
-import { SlashCommandBuilder, REST, Routes, EmbedBuilder } from "discord.js";
+import { SlashCommandBuilder, REST, Routes } from "discord.js";
+import { RunOutput } from "../claude/output.js";
 import type { ClaudeManager } from '../claude/manager.js';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -147,28 +148,19 @@ export class CommandHandler {
     console.log(`Existing session ID: ${sessionId || "none"}`);
 
     try {
-      // Acknowledge the interaction first
+      // Acknowledge the interaction first (must happen within 3 seconds)
       await interaction.deferReply();
+      await interaction.editReply({ content: `▶️ \`/${subcommand}\` ${prompt}`.trim(), embeds: [] });
+      const statusMessage = await interaction.fetchReply();
 
-      // Create status embed
-      const statusEmbed = new EmbedBuilder()
-        .setColor(0xFFD700);
+      const output = new RunOutput({
+        channel,
+        statusMessage,
+        threadName: formattedPrompt,
+        isNewSession,
+        workingDir: this.claudeManager.getWorkingDir(channelName),
+      });
 
-      if (isNewSession) {
-        statusEmbed
-          .setTitle("🆕 Starting New Session")
-          .setDescription(`Running \`/${subcommand}\`...\nInitializing Claude Code...`);
-      } else {
-        statusEmbed
-          .setTitle("🔄 Continuing Session")
-          .setDescription(`Running \`/${subcommand}\`...\n**Session ID:** ${sessionId}\nResuming Claude Code...`);
-      }
-
-      // Edit the deferred reply with our embed
-      const reply = await interaction.editReply({ embeds: [statusEmbed] });
-      this.claudeManager.setDiscordMessage(channelId, reply);
-
-      // Create Discord context
       const discordContext = {
         channelId: channelId,
         channelName: channelName,
@@ -176,19 +168,24 @@ export class CommandHandler {
         messageId: interaction.id,
       };
 
-      // Reserve the channel and run Claude Code
-      this.claudeManager.reserveChannel(channelId, sessionId, reply);
-      await this.claudeManager.runClaudeCode(
-        channelId,
-        channelName,
-        formattedPrompt,
-        sessionId,
-        discordContext
-      );
+      this.claudeManager.reserveChannel(channelId, sessionId, output);
+      try {
+        await this.claudeManager.runClaudeCode(
+          channelId,
+          channelName,
+          formattedPrompt,
+          sessionId,
+          output,
+          discordContext
+        );
+      } catch (error) {
+        console.error("Error running Claude Code:", error);
+        this.claudeManager.releaseChannel(channelId);
+        await output.fail(error instanceof Error ? error.message : String(error));
+      }
     } catch (error) {
-      console.error("Error running Claude Code:", error);
-      this.claudeManager.clearSession(channelId);
-
+      console.error("Error starting /cc command:", error);
+      this.claudeManager.releaseChannel(channelId);
       const errorMessage = error instanceof Error ? error.message : String(error);
       try {
         await interaction.editReply(`Error: ${errorMessage}`);

@@ -1,23 +1,20 @@
 import { spawn } from "child_process";
 import * as path from "path";
 import * as fs from "fs";
-import { EmbedBuilder } from "discord.js";
+import { RunOutput } from "./output.js";
 import type { SDKMessage } from "../types/index.js";
 import { buildClaudeCommand, type DiscordContext } from "../utils/shell.js";
 import { DatabaseManager } from "../db/database.js";
 
 export class ClaudeManager {
   private db: DatabaseManager;
-  private channelMessages = new Map<string, any>();
-  private channelToolCalls = new Map<string, Map<string, { message: any, toolId: string }>>();
   private channelNames = new Map<string, string>();
-  private channelLastTextMessage = new Map<string, string>(); // Track last text to avoid duplicates
   private channelProcesses = new Map<
     string,
     {
       process: any;
       sessionId?: string;
-      discordMessage: any;
+      output: RunOutput;
     }
   >();
 
@@ -44,23 +41,20 @@ export class ClaudeManager {
   }
 
   clearSession(channelId: string): void {
+    const active = this.channelProcesses.get(channelId);
+    if (active) {
+      active.output.fail("Stopped (session cleared).");
+    }
     this.killActiveProcess(channelId);
     this.db.clearSession(channelId);
-    this.channelMessages.delete(channelId);
-    this.channelToolCalls.delete(channelId);
     this.channelNames.delete(channelId);
     this.channelProcesses.delete(channelId);
-  }
-
-  setDiscordMessage(channelId: string, message: any): void {
-    this.channelMessages.set(channelId, message);
-    this.channelToolCalls.set(channelId, new Map());
   }
 
   reserveChannel(
     channelId: string,
     sessionId: string | undefined,
-    discordMessage: any
+    output: RunOutput
   ): void {
     // Kill any existing process (safety measure)
     const existingProcess = this.channelProcesses.get(channelId);
@@ -75,8 +69,14 @@ export class ClaudeManager {
     this.channelProcesses.set(channelId, {
       process: null, // Will be set when process actually starts
       sessionId,
-      discordMessage,
+      output,
     });
+  }
+
+  /** Drop the channel lock without touching the saved session. */
+  releaseChannel(channelId: string): void {
+    this.killActiveProcess(channelId);
+    this.channelProcesses.delete(channelId);
   }
 
   getSessionId(channelId: string): string | undefined {
@@ -87,16 +87,15 @@ export class ClaudeManager {
     channelId: string,
     channelName: string,
     prompt: string,
-    sessionId?: string,
+    sessionId: string | undefined,
+    output: RunOutput,
     discordContext?: DiscordContext,
     model?: string
   ): Promise<void> {
-    // Store the channel name for path replacement
     this.channelNames.set(channelId, channelName);
     const workingDir = path.join(this.baseFolder, channelName);
     console.log(`Running Claude Code in: ${workingDir}`);
 
-    // Check if working directory exists
     if (!fs.existsSync(workingDir)) {
       throw new Error(`Working directory does not exist: ${workingDir}`);
     }
@@ -114,7 +113,6 @@ export class ClaudeManager {
 
     console.log(`Claude process spawned with PID: ${claude.pid}`);
 
-    // Update the channel process tracking with actual process
     const channelProcess = this.channelProcesses.get(channelId);
     if (channelProcess) {
       channelProcess.process = claude;
@@ -122,98 +120,75 @@ export class ClaudeManager {
 
     // Close stdin to signal we're not sending input
     claude.stdin.end();
+    output.start();
 
-    // Add immediate listeners to debug
-    claude.on("spawn", () => {
-      console.log("Process successfully spawned");
-    });
+    const saveSession = (id: string | undefined) => {
+      if (!id) return;
+      this.db.setSession(channelId, id, this.channelNames.get(channelId) || channelName);
+    };
 
-    claude.on("error", (error) => {
-      console.error("Process spawn error:", error);
-    });
+    // Only clear the channel lock if it still belongs to this process.
+    const release = () => {
+      if (this.channelProcesses.get(channelId)?.process === claude) {
+        this.channelProcesses.delete(channelId);
+      }
+    };
 
     let buffer = "";
+    let gotResult = false;
 
-    // Set a timeout for the Claude process (5 minutes)
     const timeout = setTimeout(() => {
       console.log("Claude process timed out, killing it");
+      output.fail("Timed out after 5 minutes. For long jobs, ask me to run them in the background.");
       claude.kill("SIGTERM");
-
-      const channel = this.channelMessages.get(channelId)?.channel;
-      if (channel) {
-        const timeoutEmbed = new EmbedBuilder()
-          .setTitle("⏰ Timeout")
-          .setDescription("Claude Code took too long to respond (5 minutes)")
-          .setColor(0xFFD700); // Yellow for timeout
-        
-        channel.send({ embeds: [timeoutEmbed] }).catch(console.error);
-      }
-    }, 5 * 60 * 1000); // 5 minutes
+    }, 5 * 60 * 1000);
 
     claude.stdout.on("data", (data) => {
       const rawData = data.toString();
-      console.log("Raw stdout data:", rawData);
-      
-      // Log all streamed output to log.txt
+
       try {
-        fs.appendFileSync(path.join(process.cwd(), 'log.txt'), 
+        fs.appendFileSync(path.join(process.cwd(), 'log.txt'),
           `[${new Date().toISOString()}] Channel: ${channelId}\n${rawData}\n---\n`);
       } catch (error) {
         console.error("Error writing to log.txt:", error);
       }
-      
+
       buffer += rawData;
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
 
       for (const line of lines) {
-        if (line.trim()) {
-          console.log("Processing line:", line);
-          try {
-            const parsed: SDKMessage = JSON.parse(line);
-            console.log("Parsed message type:", parsed.type);
-
-            if (parsed.type === "assistant" && parsed.message.content) {
-              this.handleAssistantMessage(channelId, parsed).catch(console.error);
-            } else if (parsed.type === "user" && parsed.message.content) {
-              this.handleToolResultMessage(channelId, parsed).catch(console.error);
-            } else if (parsed.type === "result") {
-              this.handleResultMessage(channelId, parsed).then(() => {
-                clearTimeout(timeout);
-                claude.kill("SIGTERM");
-                this.channelProcesses.delete(channelId);
-              }).catch(console.error);
-            } else if (parsed.type === "system") {
-              console.log("System message:", parsed.subtype);
-              if (parsed.subtype === "init") {
-                this.handleInitMessage(channelId, parsed).catch(console.error);
-              }
-              const channelName = this.channelNames.get(channelId) || "default";
-              this.db.setSession(channelId, parsed.session_id, channelName);
-            }
-          } catch (error) {
-            console.error("Error parsing JSON:", error, "Line:", line);
-          }
+        if (!line.trim()) continue;
+        let parsed: SDKMessage;
+        try {
+          parsed = JSON.parse(line);
+        } catch (error) {
+          console.error("Error parsing JSON:", error, "Line:", line);
+          continue;
         }
-      }
-    });
 
-    claude.on("close", (code) => {
-      console.log(`Claude process exited with code ${code}`);
-      clearTimeout(timeout);
-      // Ensure cleanup on process close
-      this.channelProcesses.delete(channelId);
-
-      if (code !== 0 && code !== null) {
-        // Process failed - send error embed to Discord
-        const channel = this.channelMessages.get(channelId)?.channel;
-        if (channel) {
-          const errorEmbed = new EmbedBuilder()
-            .setTitle("❌ Claude Code Failed")
-            .setDescription(`Process exited with code: ${code}`)
-            .setColor(0xFF0000); // Red for error
-          
-          channel.send({ embeds: [errorEmbed] }).catch(console.error);
+        try {
+          if (parsed.type === "assistant" && parsed.message?.content) {
+            output.handleAssistant(parsed);
+            saveSession(parsed.session_id);
+          } else if (parsed.type === "user" && parsed.message?.content) {
+            output.handleToolResults(parsed);
+          } else if (parsed.type === "result") {
+            gotResult = true;
+            clearTimeout(timeout);
+            saveSession(parsed.session_id);
+            output.finish(parsed).finally(() => {
+              claude.kill("SIGTERM");
+              release();
+            });
+          } else if (parsed.type === "system") {
+            if (parsed.subtype === "init") {
+              output.handleInit(parsed);
+            }
+            saveSession(parsed.session_id);
+          }
+        } catch (error) {
+          console.error("Error handling Claude message:", error);
         }
       }
     });
@@ -221,238 +196,29 @@ export class ClaudeManager {
     claude.stderr.on("data", (data) => {
       const stderrOutput = data.toString();
       console.error("Claude stderr:", stderrOutput);
+      output.handleStderr(stderrOutput);
+    });
 
-      // If there's significant stderr output, send warning to Discord
-      if (
-        stderrOutput.trim() &&
-        !stderrOutput.includes("INFO") &&
-        !stderrOutput.includes("DEBUG")
-      ) {
-        const channel = this.channelMessages.get(channelId)?.channel;
-        if (channel) {
-          const warningEmbed = new EmbedBuilder()
-            .setTitle("⚠️ Warning")
-            .setDescription(stderrOutput.trim())
-            .setColor(0xFFA500); // Orange for warnings
-          
-          channel.send({ embeds: [warningEmbed] }).catch(console.error);
-        }
+    claude.on("close", (code, signal) => {
+      console.log(`Claude process exited with code ${code} (signal ${signal})`);
+      clearTimeout(timeout);
+      if (!gotResult) {
+        output.fail(
+          code !== null && code !== 0
+            ? `Claude Code exited with code ${code}.`
+            : "Claude Code stopped without replying."
+        );
       }
+      release();
     });
 
     claude.on("error", (error) => {
       console.error("Claude process error:", error);
       clearTimeout(timeout);
-
-      // Clean up process tracking on error
-      this.channelProcesses.delete(channelId);
-
-      // Send error to Discord
-      const channel = this.channelMessages.get(channelId)?.channel;
-      if (channel) {
-        const processErrorEmbed = new EmbedBuilder()
-          .setTitle("❌ Process Error")
-          .setDescription(error.message)
-          .setColor(0xFF0000); // Red for errors
-        
-        channel.send({ embeds: [processErrorEmbed] }).catch(console.error);
-      }
+      output.fail(`Couldn't run Claude Code: ${error.message}`);
+      release();
     });
   }
-
-  private async handleInitMessage(channelId: string, parsed: any): Promise<void> {
-    const channel = this.channelMessages.get(channelId)?.channel;
-    if (!channel) return;
-    
-    const initEmbed = new EmbedBuilder()
-      .setTitle("🚀 Claude Code Session Started")
-      .setDescription(`**Working Directory:** ${parsed.cwd}\n**Model:** ${parsed.model}\n**Tools:** ${parsed.tools.length} available`)
-      .setColor(0x00FF00); // Green for init
-    
-    try {
-      await channel.send({ embeds: [initEmbed] });
-    } catch (error) {
-      console.error("Error sending init message:", error);
-    }
-  }
-
-  private async handleAssistantMessage(
-    channelId: string,
-    parsed: SDKMessage & { type: "assistant" }
-  ): Promise<void> {
-    const channel = this.channelMessages.get(channelId)?.channel;
-    if (!channel) return;
-
-    const content = Array.isArray(parsed.message.content)
-      ? parsed.message.content.find((c: any) => c.type === "text")?.text || ""
-      : parsed.message.content;
-
-    // Check for tool use in the message
-    const toolUses = Array.isArray(parsed.message.content)
-      ? parsed.message.content.filter((c: any) => c.type === "tool_use")
-      : [];
-
-    const toolCalls = this.channelToolCalls.get(channelId) || new Map();
-
-    try {
-      // If there's text content, send an assistant message
-      if (content && content.trim()) {
-        const assistantEmbed = new EmbedBuilder()
-          .setTitle("💬 Claude")
-          .setDescription(content)
-          .setColor(0x7289DA); // Discord blurple
-
-        await channel.send({ embeds: [assistantEmbed] });
-
-        // Track last text message to avoid duplicate in session complete
-        this.channelLastTextMessage.set(channelId, content.trim());
-      }
-      
-      // If there are tool uses, send a message for each tool
-      for (const tool of toolUses) {
-        let toolMessage = `🔧 ${tool.name}`;
-
-        if (tool.input && Object.keys(tool.input).length > 0) {
-          const inputs = Object.entries(tool.input)
-            .map(([key, value]) => {
-              let val = String(value);
-              // Replace base folder path with relative path
-              const channelName = this.channelNames.get(channelId);
-              if (channelName) {
-                const basePath = `${this.baseFolder}${channelName}`;
-                if (val === basePath) {
-                  val = ".";
-                } else if (val.startsWith(basePath + "/")) {
-                  val = val.replace(basePath + "/", "./");
-                }
-              }
-              return `${key}=${val}`;
-            })
-            .join(", ");
-          toolMessage += ` (${inputs})`;
-        }
-
-        const toolEmbed = new EmbedBuilder()
-          .setDescription(`⏳ ${toolMessage}`)
-          .setColor(0x0099FF); // Blue for tool calls
-
-        const sentMessage = await channel.send({ embeds: [toolEmbed] });
-        
-        // Track this tool call message for later updating
-        toolCalls.set(tool.id, {
-          message: sentMessage,
-          toolId: tool.id
-        });
-      }
-
-      const channelName = this.channelNames.get(channelId) || "default";
-      this.db.setSession(channelId, parsed.session_id, channelName);
-      this.channelToolCalls.set(channelId, toolCalls);
-    } catch (error) {
-      console.error("Error sending assistant message:", error);
-    }
-  }
-
-  private async handleToolResultMessage(channelId: string, parsed: any): Promise<void> {
-    const toolResults = Array.isArray(parsed.message.content)
-      ? parsed.message.content.filter((c: any) => c.type === "tool_result")
-      : [];
-
-    if (toolResults.length === 0) return;
-
-    const toolCalls = this.channelToolCalls.get(channelId) || new Map();
-
-    for (const result of toolResults) {
-      const toolCall = toolCalls.get(result.tool_use_id);
-      if (toolCall && toolCall.message) {
-        try {
-          // Get the first line of the result
-          const firstLine = result.content.split('\n')[0].trim();
-          const resultText = firstLine.length > 100 
-            ? firstLine.substring(0, 100) + "..."
-            : firstLine;
-          
-          // Get the current embed and update it
-          const currentEmbed = toolCall.message.embeds[0];
-          const originalDescription = currentEmbed.data.description.replace("⏳", "✅");
-          const isError = result.is_error === true;
-          
-          const updatedEmbed = new EmbedBuilder();
-          
-          if (isError) {
-            updatedEmbed
-              .setDescription(`❌ ${originalDescription.substring(2)}\n*${resultText}*`)
-              .setColor(0xFF0000); // Red for errors
-          } else {
-            updatedEmbed
-              .setDescription(`${originalDescription}\n*${resultText}*`)
-              .setColor(0x00FF00); // Green for completed
-          }
-
-          await toolCall.message.edit({ embeds: [updatedEmbed] });
-        } catch (error) {
-          console.error("Error updating tool result message:", error);
-        }
-      }
-    }
-  }
-
-  private async handleResultMessage(
-    channelId: string,
-    parsed: SDKMessage & { type: "result" }
-  ): Promise<void> {
-    console.log("Result message:", parsed);
-    const channelName = this.channelNames.get(channelId) || "default";
-    this.db.setSession(channelId, parsed.session_id, channelName);
-
-    const channel = this.channelMessages.get(channelId)?.channel;
-    if (!channel) return;
-
-    // Create a final result embed
-    const resultEmbed = new EmbedBuilder();
-
-    if (parsed.subtype === "success") {
-      const resultText = "result" in parsed ? parsed.result : "Task completed";
-      const lastMessage = this.channelLastTextMessage.get(channelId) || "";
-
-      // Check if result is same as last message to avoid duplication
-      const isDuplicate = resultText.trim() === lastMessage.trim();
-
-      if (isDuplicate) {
-        // Just show brief completion without repeating content
-        resultEmbed
-          .setTitle("✅ Session Complete")
-          .setDescription(`*Completed in ${parsed.num_turns} turns*`)
-          .setColor(0x00FF00);
-      } else {
-        // Show result if it's different from last message
-        let description = resultText;
-        description += `\n\n*Completed in ${parsed.num_turns} turns*`;
-        resultEmbed
-          .setTitle("✅ Session Complete")
-          .setDescription(description)
-          .setColor(0x00FF00);
-      }
-
-      // Clean up tracking
-      this.channelLastTextMessage.delete(channelId);
-    } else {
-      resultEmbed
-        .setTitle("❌ Session Failed")
-        .setDescription(`Task failed: ${parsed.subtype}`)
-        .setColor(0xFF0000); // Red for failure
-    }
-
-    try {
-      await channel.send({ embeds: [resultEmbed] });
-    } catch (error) {
-      console.error("Error sending result message:", error);
-    }
-
-    console.log("Got result message, cleaning up process tracking");
-  }
-
-
 
   // Clean up resources
   destroy(): void {

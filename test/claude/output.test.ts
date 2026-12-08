@@ -1,0 +1,116 @@
+import { describe, it, expect, vi } from 'vitest';
+import { RunOutput } from '../../src/claude/output.js';
+
+/** Minimal fake of the discord.js objects RunOutput touches. */
+function fakeDiscord() {
+  const threadMessages: any[] = [];
+  const channelMessages: any[] = [];
+  const makeMsg = (list: any[], content: string) => {
+    const msg: any = {
+      content,
+      edit: vi.fn(async ({ content }: any) => { msg.content = content; return msg; }),
+      startThread: vi.fn(async () => thread),
+    };
+    list.push(msg);
+    return msg;
+  };
+  const thread = { send: vi.fn(async ({ content }: any) => makeMsg(threadMessages, content)) };
+  const channel = { send: vi.fn(async ({ content }: any) => makeMsg(channelMessages, content)) };
+  const removeReaction = vi.fn(async () => {});
+  const userMessage = {
+    react: vi.fn(async () => {}),
+    client: { user: { id: 'bot' } },
+    reactions: { resolve: vi.fn(() => ({ users: { remove: removeReaction } })) },
+  };
+  return { channel, thread, threadMessages, channelMessages, userMessage, removeReaction };
+}
+
+const assistant = (...content: any[]) => ({ type: 'assistant', message: { content }, session_id: 's' });
+const toolResult = (id: string, is_error = false, content = 'ok') =>
+  ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error, content }] } });
+const success = (result: string) => ({ type: 'result', subtype: 'success', is_error: false, result, num_turns: 3 });
+
+function newOutput(d: ReturnType<typeof fakeDiscord>) {
+  return new RunOutput({
+    channel: d.channel,
+    userMessage: d.userMessage,
+    threadName: 'what is using the RAM',
+    isNewSession: false,
+    workingDir: '/base/atomserver',
+  });
+}
+
+describe('RunOutput', () => {
+  it('posts only the answer when there is nothing to log', async () => {
+    const d = fakeDiscord();
+    const out = newOutput(d);
+    out.start();
+    out.handleAssistant(assistant({ type: 'text', text: 'Hello Tom' }));
+    await out.finish(success('Hello Tom'));
+
+    expect(d.channelMessages.map((m) => m.content)).toEqual(['Hello Tom']);
+    expect(d.userMessage.react).toHaveBeenCalledWith('👀');
+    expect(d.removeReaction).toHaveBeenCalledWith('bot');
+  });
+
+  it('puts tools, thinking and interim text in one thread and the answer in one message', async () => {
+    const d = fakeDiscord();
+    const out = newOutput(d);
+    out.start();
+    out.handleInit({ model: 'claude-opus', cwd: '/base/atomserver' });
+    out.handleAssistant(assistant({ type: 'thinking', thinking: 'Let me check memory.' }));
+    out.handleAssistant(assistant({ type: 'text', text: 'Checking free memory.' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'free -h' } }));
+    out.handleToolResults(toolResult('t1'));
+    out.handleAssistant(assistant({ type: 'tool_use', id: 't2', name: 'Read', input: { file_path: '/base/atomserver/notes.md' } }));
+    out.handleToolResults(toolResult('t2', true, 'File not found\nmore'));
+    out.handleAssistant(assistant({ type: 'text', text: 'You have 13GB used.' }));
+    await out.finish(success('You have 13GB used.'));
+
+    // Channel: status message + answer. Nothing else.
+    expect(d.channelMessages).toHaveLength(2);
+    expect(d.channelMessages[0].content).toMatch(/^🧠 ✅ 2 steps · \d+s · claude-opus$/);
+    expect(d.channelMessages[1].content).toBe('You have 13GB used.');
+
+    // Thread: one message holding the whole log.
+    expect(d.threadMessages).toHaveLength(1);
+    const log = d.threadMessages[0].content;
+    expect(log).toContain('🔄 Continuing session · claude-opus');
+    expect(log).toContain('💭\n> Let me check memory.');
+    expect(log).toContain('💬 Checking free memory.');
+    expect(log).toContain('✅ Bash `free -h`');
+    expect(log).toContain('❌ Read `./notes.md`\n   ↳ *File not found*');
+    expect(log).not.toContain('13GB');
+  });
+
+  it('splits a long log across several thread messages', async () => {
+    const d = fakeDiscord();
+    const out = newOutput(d);
+    for (let i = 0; i < 40; i++) {
+      out.handleAssistant(assistant({ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: `echo ${'x'.repeat(80)} ${i}` } }));
+    }
+    await out.finish(success('done'));
+    expect(d.threadMessages.length).toBeGreaterThan(1);
+    for (const m of d.threadMessages) expect(m.content.length).toBeLessThanOrEqual(2000);
+  });
+
+  it('reports failures in the final message and reacts ❌', async () => {
+    const d = fakeDiscord();
+    const out = newOutput(d);
+    out.start();
+    out.handleStderr('boom: something broke');
+    await out.fail('Claude Code exited with code 1.');
+
+    expect(d.channelMessages).toHaveLength(1);
+    expect(d.channelMessages[0].content).toContain('❌ Claude Code exited with code 1.');
+    expect(d.channelMessages[0].content).toContain('boom: something broke');
+    expect(d.userMessage.react).toHaveBeenCalledWith('❌');
+  });
+
+  it('only reports once even if fail follows finish', async () => {
+    const d = fakeDiscord();
+    const out = newOutput(d);
+    await out.finish(success('hi'));
+    await out.fail('late close');
+    expect(d.channelMessages.map((m) => m.content)).toEqual(['hi']);
+  });
+});
