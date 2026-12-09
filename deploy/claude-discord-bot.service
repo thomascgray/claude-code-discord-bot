@@ -1,0 +1,45 @@
+# The Discord bot. Runs as `claudebot`, which can't read either home folder.
+# It only talks to Discord and asks the two runners to start Claude:
+#   home channels -> claude-runner-tom  (as tom)
+#   #work         -> claude-runner-work (as work, sandboxed)
+[Unit]
+Description=Claude Code Discord Bot
+After=network-online.target claude-runner-tom.service claude-runner-work.service
+Wants=network-online.target claude-runner-tom.service claude-runner-work.service
+
+[Service]
+Type=simple
+User=claudebot
+Group=claudebot
+# Only to reach the runners' sockets (/run/claude-runner-{tom,work}, mode 0750).
+SupplementaryGroups=tom work
+EnvironmentFile=/etc/claude-discord-bot/env
+Environment=HOME=/var/lib/claude-discord-bot
+Environment=RUNNER_SOCKET_HOME=/run/claude-runner-tom/runner.sock
+Environment=RUNNER_SOCKET_WORK=/run/claude-runner-work/runner.sock
+Environment=WORK_BASE_FOLDER=/home/work/discord-claude-integration
+StateDirectory=claude-discord-bot
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/claude-discord-bot
+ExecStart=/usr/local/bin/bun run /opt/claude-discord-bot/src/index.ts
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/mnt -/DATA -/var/lib/casaos
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
