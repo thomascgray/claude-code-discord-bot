@@ -42,6 +42,15 @@ This is **Tom's personal fork** of the claude-code-discord-bot, customized for r
 - Setup from scratch: `sudo bash deploy/setup-isolation.sh` (idempotent, ends with PASS/FAIL checks, including inside the work sandbox).
 - Root still beats all of this (container escape, captured sudo password).
 
+### Scheduled jobs
+
+- `schedules.json` (repo root) lists jobs: name, channel, `HH:MM` time, weekdays, IANA timezone, prompt, thread title (`{date}` → "Thursday 10 December 2026"), optional model, `enabled`. Validated by `parseSchedules` in `src/scheduler/scheduler.ts`; a bad file is logged and ignored.
+- At the time, the bot posts a starter message in the channel that pings Tom, opens a thread on it and runs the prompt there through the normal path (`DiscordBot.runScheduledJob` → `startRun`), so the usual runner and permission policy apply. Replying in the thread continues the session.
+- It's deployed into root-owned `/opt`, **never read from a home folder**: a #work job runs with work credentials, so `tom` must not be able to edit the schedule.
+- Last run date per job is in the `scheduled_runs` table (sessions.db), so restarts don't re-run a job. A run missed while the bot was down still fires if it's less than 2h late. A job that fails to start isn't retried that day.
+- Unattended strict runs can't answer approval prompts, so their prompts/skills must stick to the read-only tools in `STRICT_ALLOWED_TOOLS`.
+- **#work skills** live in `deploy/work-skills/<name>/SKILL.md`. `claude-bot-deploy` installs each one root-owned into `/home/work/discord-claude-integration/work/.claude/skills/`. `standup` drafts Tom's daily standup from Jira/GitHub. It runs weekdays at 09:00 UK time and on demand ("standup", "jira daily", "tomorrow's daily update"…).
+
 ### Other Customizations
 
 - **Duplicate message detection**: The "Session Complete" embed now detects when its result matches the last Claude text message, avoiding redundant content

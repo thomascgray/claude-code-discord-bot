@@ -1,4 +1,5 @@
 import {
+  ChannelType,
   Client,
   GatewayIntentBits,
 } from "discord.js";
@@ -9,6 +10,7 @@ import { parseModelPrefix } from '../utils/shell.js';
 import { RunOutput } from '../claude/output.js';
 import { resolveChannel, threadTitle } from './channel-info.js';
 import { startsThreadPerMessage } from '../utils/channel-policy.js';
+import type { ScheduledJob } from '../scheduler/scheduler.js';
 
 export class DiscordBot {
   public client: Client; // Make public so MCP server can access it
@@ -141,6 +143,32 @@ export class DiscordBot {
       }
     }
 
+    const attachments = message.attachments
+      ? Array.from(message.attachments.values()).map((a: any) => ({ name: String(a.name || "file"), url: String(a.url) }))
+      : [];
+
+    await this.startRun({
+      runChannel, channelName, prompt: userPrompt, model, triggerMessage: message,
+      threadName: userPrompt || "Claude", inThread, attachments,
+    });
+  }
+
+  /**
+   * Run Claude in a channel or thread and stream the output there. Used for
+   * Tom's messages and for scheduled jobs (whose trigger is the bot's own
+   * starter message).
+   */
+  private async startRun(opts: {
+    runChannel: any;
+    channelName: string;
+    prompt: string;
+    model?: string;
+    triggerMessage: any;
+    threadName: string;
+    inThread: boolean;
+    attachments?: { name: string; url: string }[];
+  }): Promise<void> {
+    const { runChannel, channelName, prompt, model, triggerMessage, inThread, attachments } = opts;
     const channelId = runChannel.id;
 
     // Atomic check-and-lock: if channel/thread is already processing, skip
@@ -148,7 +176,7 @@ export class DiscordBot {
       console.log(
         `Channel ${channelId} is already processing, skipping new message`
       );
-      await message.react("⏳").catch(() => {});
+      await triggerMessage.react("⏳").catch(() => {});
       return;
     }
 
@@ -160,8 +188,8 @@ export class DiscordBot {
     const workingDir = this.claudeManager.getWorkingDir(channelName);
     const output = new RunOutput({
       channel: runChannel,
-      userMessage: message,
-      threadName: userPrompt || "Claude",
+      userMessage: triggerMessage,
+      threadName: opts.threadName,
       model,
       isNewSession: !sessionId,
       workingDir,
@@ -172,21 +200,18 @@ export class DiscordBot {
     this.claudeManager.reserveChannel(channelId, sessionId, output);
 
     try {
+      // Approvals are only ever accepted from the allowed user, whoever triggered the run.
       const discordContext = {
         channelId: channelId,
         channelName: channelName,
-        userId: message.author.id,
-        messageId: message.id,
+        userId: this.allowedUserId,
+        messageId: triggerMessage.id,
       };
 
       // The runner downloads attachments into the channel folder (as its own
       // user) and tells Claude where they are.
-      const attachments = message.attachments
-        ? Array.from(message.attachments.values()).map((a: any) => ({ name: String(a.name || "file"), url: String(a.url) }))
-        : [];
-
       await this.claudeManager.runClaudeCode(
-        channelId, channelName, userPrompt, sessionId, output, discordContext, model, attachments
+        channelId, channelName, prompt, sessionId, output, discordContext, model, attachments
       );
     } catch (error) {
       console.error("Error running Claude Code:", error);
@@ -194,6 +219,29 @@ export class DiscordBot {
       this.claudeManager.releaseChannel(channelId);
       await output.fail(errorMessage);
     }
+  }
+
+  /**
+   * Run a scheduled job: post a starter message in the job's channel that
+   * pings Tom, open a thread on it, and run the prompt there. Replies in the
+   * thread continue the same session, so the result can be tweaked.
+   */
+  async runScheduledJob(job: ScheduledJob, prompt: string, title: string): Promise<void> {
+    const channel = this.client.channels.cache.find(
+      (c: any) => c?.type === ChannelType.GuildText && c.name?.toLowerCase() === job.channel
+    ) as any;
+    if (!channel) throw new Error(`No text channel named #${job.channel}`);
+
+    const starter = await channel.send({
+      content: `🗓️ **${title}** <@${this.allowedUserId}>`,
+      allowedMentions: { users: [this.allowedUserId] },
+    });
+    const thread = await starter.startThread({ name: threadTitle(title), autoArchiveDuration: 10080 });
+
+    await this.startRun({
+      runChannel: thread, channelName: job.channel, prompt, model: job.model,
+      triggerMessage: starter, threadName: title, inThread: true,
+    });
   }
 
   async login(token: string): Promise<void> {

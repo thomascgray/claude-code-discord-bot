@@ -27,6 +27,22 @@ export class DatabaseManager {
         last_used INTEGER NOT NULL
       )
     `);
+    // Last local date ("2026-12-10") each scheduled job ran, so restarts don't re-run it.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS scheduled_runs (
+        name TEXT PRIMARY KEY,
+        last_run_date TEXT NOT NULL
+      )
+    `);
+  }
+
+  getLastScheduledRun(name: string): string | undefined {
+    const row = this.db.query("SELECT last_run_date FROM scheduled_runs WHERE name = ?").get(name) as { last_run_date: string } | null;
+    return row?.last_run_date;
+  }
+
+  setLastScheduledRun(name: string, ymd: string): void {
+    this.db.query("INSERT OR REPLACE INTO scheduled_runs (name, last_run_date) VALUES (?, ?)").run(name, ymd);
   }
 
   getSession(channelId: string): string | undefined {

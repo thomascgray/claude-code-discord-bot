@@ -9,6 +9,7 @@ vi.mock('discord.js', () => ({
     login: vi.fn().mockResolvedValue(undefined),
     user: { tag: 'TestBot#1234', id: 'bot-123' }
   })),
+  ChannelType: { GuildText: 0 },
   GatewayIntentBits: {
     Guilds: 1,
     GuildMessages: 2,
@@ -120,6 +121,50 @@ describe('DiscordBot', () => {
       await handler(bot)(msg);
       expect(mockClaudeManager.runClaudeCode).not.toHaveBeenCalled();
       expect(msg.reply).toHaveBeenCalled();
+    });
+  });
+
+  describe('runScheduledJob', () => {
+    const job = {
+      name: 'standup', channel: 'work', time: '09:00', days: ['mon'] as any, timezone: 'Europe/London',
+      prompt: 'p', title: 't', model: 'sonnet' as const,
+    };
+
+    beforeEach(() => {
+      mockClaudeManager.hasActiveProcess.mockReturnValue(false);
+      mockClaudeManager.getSessionId.mockReturnValue(undefined);
+      (mockClaudeManager as any).getWorkingDir = vi.fn((n: string) => `/base/${n}`);
+      mockClaudeManager.runClaudeCode.mockResolvedValue(undefined);
+    });
+
+    const withChannels = (bot: any, channels: any[]) => {
+      bot.client.channels = { cache: { find: (fn: any) => channels.find(fn) } };
+    };
+
+    it('posts a starter that pings Tom, opens a thread and runs the prompt there as #work', async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      const thread = { id: 'sched-thread', send: vi.fn(async () => ({ edit: vi.fn() })) };
+      const starter = { id: 'starter-1', react: vi.fn(async () => {}), startThread: vi.fn(async () => thread) };
+      const work = { type: 0, name: 'work', send: vi.fn(async () => starter) };
+      withChannels(bot, [{ type: 2, name: 'work' }, work]);
+
+      await bot.runScheduledJob(job, '/standup Thursday', 'Standup draft · Thursday 10 December 2026');
+
+      expect(work.send).toHaveBeenCalledWith({
+        content: expect.stringContaining('<@user-123>'),
+        allowedMentions: { users: ['user-123'] },
+      });
+      expect(starter.startThread).toHaveBeenCalledWith(expect.objectContaining({ name: 'Standup draft · Thursday 10 December 2026' }));
+      const [channelId, channelName, prompt, , , ctx, model] = mockClaudeManager.runClaudeCode.mock.calls[0]!;
+      expect([channelId, channelName, prompt, model]).toEqual(['sched-thread', 'work', '/standup Thursday', 'sonnet']);
+      expect(ctx).toMatchObject({ channelName: 'work', userId: 'user-123', messageId: 'starter-1' });
+    });
+
+    it('throws if the channel does not exist', async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      withChannels(bot, []);
+      await expect(bot.runScheduledJob(job, 'p', 't')).rejects.toThrow('#work');
+      expect(mockClaudeManager.runClaudeCode).not.toHaveBeenCalled();
     });
   });
 });

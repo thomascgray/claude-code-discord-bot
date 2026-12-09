@@ -54,6 +54,11 @@ export class ClaudeManager {
     this.db.cleanupOldSessions();
   }
 
+  /** Where scheduled jobs record their last run (same sqlite file as sessions). */
+  get scheduleStore(): DatabaseManager {
+    return this.db;
+  }
+
   getWorkingDir(channelName: string): string {
     return path.join(this.runners.bases[runnerFor(channelName)], channelName);
   }
