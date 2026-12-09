@@ -81,6 +81,22 @@ describe('buildClaudeArgs in strict channels', () => {
     expect(allowed.some((t: string) => /push|commit|fetch|pull|branch|gh api/.test(t))).toBe(false);
   });
 
+  it('pre-approves read-only Jira/Sentry tools and nothing that writes', () => {
+    const allowed = valueOf(buildClaudeArgs(undefined, ctx), '--allowedTools')!.split(',');
+    for (const t of ['mcp__atlassian__getJiraIssue', 'mcp__atlassian__searchJiraIssuesUsingJql', 'mcp__sentry__get_issue_details', 'mcp__sentry__search_issues']) {
+      expect(allowed).toContain(t);
+    }
+    const mcp = allowed.filter((t: string) => t.startsWith('mcp__'));
+    expect(mcp.length).toBeGreaterThan(50);
+    for (const t of mcp) {
+      // Every pre-approved MCP tool must be a read: get/find/search/lookup/render or an identity check.
+      expect(t).toMatch(/^mcp__(atlassian|sentry)__(get|find|search|lookup|render|whoami$|atlassianUserInfo$)/);
+    }
+    for (const t of ['mcp__atlassian__fetch', 'mcp__atlassian__addCommentToJiraIssue', 'mcp__atlassian__transitionJiraIssue', 'mcp__sentry__update_issue', 'mcp__sentry__analyze_issue_with_seer']) {
+      expect(allowed).not.toContain(t);
+    }
+  });
+
   it('points the inline MCP config at the loopback approval server with the channel as headers', () => {
     const cfg = JSON.parse(valueOf(buildClaudeArgs(undefined, ctx), '--mcp-config')!);
     const server = cfg.mcpServers['discord-permissions'];
