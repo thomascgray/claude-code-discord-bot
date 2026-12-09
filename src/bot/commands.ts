@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'url';
+import { resolveChannel } from './channel-info.js';
 import { SlashCommandBuilder, REST, Routes } from "discord.js";
 import { RunOutput } from "../claude/output.js";
 import type { ClaudeManager } from '../claude/manager.js';
@@ -22,7 +24,9 @@ export class CommandHandler {
 
   private loadCommandConfigs(): void {
     try {
-      const configPath = join(process.cwd(), 'commands.json');
+      // Next to the code (project root), not the working directory: the
+      // service's working directory is its state dir.
+      const configPath = fileURLToPath(new URL('../../commands.json', import.meta.url));
       const configData = readFileSync(configPath, 'utf-8');
       this.commandConfigs = JSON.parse(configData);
       console.log(`Loaded ${this.commandConfigs.length} custom commands from commands.json`);
@@ -119,8 +123,9 @@ export class CommandHandler {
     // Format the prompt with the skill prefix
     const formattedPrompt = prompt ? `/${subcommand} ${prompt}` : `/${subcommand}`;
 
-    const channelName =
-      channel && "name" in channel ? channel.name : "default";
+    // Threads route like their parent channel (and keep their own session).
+    const where = resolveChannel(channel);
+    const channelName = where.name;
 
     // Don't run in general channel
     if (channelName === "general") {
@@ -159,6 +164,7 @@ export class CommandHandler {
         threadName: formattedPrompt,
         isNewSession,
         workingDir: this.claudeManager.getWorkingDir(channelName),
+        inlineLog: where.isThread,
       });
 
       const discordContext = {

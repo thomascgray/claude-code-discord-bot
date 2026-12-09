@@ -55,4 +55,71 @@ describe('DiscordBot', () => {
       expect(() => new DiscordBot(mockClaudeManager as any, allowedUserId)).not.toThrow();
     });
   });
+
+  describe('threads', () => {
+    const handler = (bot: any) => bot.client.on.mock.calls.find((c: any[]) => c[0] === 'messageCreate')[1];
+    const attachments = () => Object.assign(new Map(), { first: () => undefined });
+    const thread = (id: string, parentName: string) => ({
+      id, name: 'whatever', isThread: () => true, parent: { name: parentName },
+      send: vi.fn(async () => ({ edit: vi.fn(), content: '' })),
+    });
+    const message = (channel: any, content: string) => ({
+      id: 'm1', content, author: { id: 'user-123', bot: false }, channel, channelId: channel.id,
+      attachments: attachments(), react: vi.fn(async () => {}), reply: vi.fn(async () => {}),
+      startThread: vi.fn(async () => thread('new-thread', channel.name)),
+    });
+
+    beforeEach(() => {
+      mockClaudeManager.hasActiveProcess.mockReturnValue(false);
+      mockClaudeManager.getSessionId.mockReturnValue(undefined);
+      (mockClaudeManager as any).getWorkingDir = vi.fn((n: string) => `/base/${n}`);
+      mockClaudeManager.runClaudeCode.mockResolvedValue(undefined);
+    });
+
+    it('starts a thread for a top-level #work message and runs there as #work', async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      const work = { id: 'work-chan', name: 'work', isThread: () => false, send: vi.fn() };
+      const msg = message(work, '#opus OWA-123: add a banner\nmore detail');
+      await handler(bot)(msg);
+      expect(msg.startThread).toHaveBeenCalledWith(expect.objectContaining({ name: 'OWA-123: add a banner' }));
+      const [channelId, channelName, prompt, , , ctx, model] = mockClaudeManager.runClaudeCode.mock.calls[0]!;
+      expect(channelId).toBe('new-thread');
+      expect(channelName).toBe('work');
+      expect(prompt).toBe('OWA-123: add a banner\nmore detail');
+      expect(model).toBe('opus');
+      expect(ctx).toMatchObject({ channelId: 'new-thread', channelName: 'work' });
+      expect(mockClaudeManager.reserveChannel).toHaveBeenCalledWith('new-thread', undefined, expect.anything());
+    });
+
+    it('continues in an existing thread without starting another, routed by the parent', async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      const t = thread('t-42', 'work');
+      t.name = 'atomserver'; // a thread's own name must not matter
+      const msg = message(t, 'now update the PR');
+      await handler(bot)(msg);
+      expect(msg.startThread).not.toHaveBeenCalled();
+      const [channelId, channelName] = mockClaudeManager.runClaudeCode.mock.calls[0]!;
+      expect(channelId).toBe('t-42');
+      expect(channelName).toBe('work');
+    });
+
+    it('leaves other channels as they were (no thread)', async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      const ch = { id: 'atom', name: 'atomserver', isThread: () => false, send: vi.fn() };
+      const msg = message(ch, 'disk space?');
+      await handler(bot)(msg);
+      expect(msg.startThread).not.toHaveBeenCalled();
+      expect(mockClaudeManager.runClaudeCode.mock.calls[0]!.slice(0, 2)).toEqual(['atom', 'atomserver']);
+    });
+
+    it("doesn't run if the thread can't be created", async () => {
+      const bot: any = new DiscordBot(mockClaudeManager as any, allowedUserId);
+      const work = { id: 'work-chan', name: 'work', isThread: () => false, send: vi.fn() };
+      const msg = message(work, 'do a thing');
+      msg.startThread = vi.fn(async () => { throw new Error('no perms'); });
+      await handler(bot)(msg);
+      expect(mockClaudeManager.runClaudeCode).not.toHaveBeenCalled();
+      expect(msg.reply).toHaveBeenCalled();
+    });
+  });
 });

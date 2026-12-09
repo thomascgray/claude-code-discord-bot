@@ -113,4 +113,38 @@ describe('RunOutput', () => {
     await out.fail('late close');
     expect(d.channelMessages.map((m) => m.content)).toEqual(['hi']);
   });
+
+  it('inline mode (inside a thread): log lives in the status message, no sub-thread', async () => {
+    const d = fakeDiscord();
+    const out = new RunOutput({
+      channel: d.channel, userMessage: d.userMessage, threadName: 'x',
+      isNewSession: true, workingDir: '/base/work', inlineLog: true,
+    });
+    out.start();
+    out.handleAssistant(assistant({ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'git status' } }));
+    out.handleToolResults(toolResult('t1'));
+    out.handleAssistant(assistant({ type: 'text', text: 'Clean tree.' }));
+    await out.finish(success('Clean tree.'));
+
+    expect(d.threadMessages).toHaveLength(0);
+    for (const m of d.channelMessages) expect(m.startThread).not.toHaveBeenCalled();
+    const [status, answer] = d.channelMessages;
+    expect(status.content).toMatch(/^🧠 ✅ 1 step/);
+    expect(status.content).toContain('git status');
+    expect(answer.content).toBe('Clean tree.');
+  });
+
+  it('inline mode keeps only the latest lines when the log gets long', async () => {
+    const d = fakeDiscord();
+    const out = new RunOutput({ channel: d.channel, threadName: 'x', isNewSession: true, inlineLog: true });
+    for (let i = 0; i < 80; i++) {
+      out.handleAssistant(assistant({ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: `echo step-${i} ${'y'.repeat(40)}` } }));
+    }
+    await out.finish(success('done'));
+    const status = d.channelMessages[0];
+    expect(status.content.length).toBeLessThanOrEqual(2000);
+    expect(status.content).toContain('earlier steps hidden');
+    expect(status.content).toContain('step-79');
+    expect(status.content).not.toContain('step-0 ');
+  });
 });

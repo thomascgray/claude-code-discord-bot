@@ -1,0 +1,50 @@
+#!/bin/bash
+# Copy the bot code from tom's checkout into /opt/claude-discord-bot (root-owned,
+# so neither tom nor work can change what claudebot and the work runner run),
+# then restart the services.
+#
+# This is the one moment code crosses from tom's side into the bot, so it
+# shows you what changed and asks first. Installed to /usr/local/sbin by
+# setup-isolation.sh. Usage: sudo claude-bot-deploy [--yes]
+set -euo pipefail
+
+SRC=/home/tom/claude-code-discord-bot
+DST=/opt/claude-discord-bot
+ITEMS=(src package.json bun.lock commands.json tsconfig.json node_modules)
+
+[[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
+command -v rsync >/dev/null || { echo "rsync is required (apt install rsync)." >&2; exit 1; }
+
+mkdir -p "$DST"
+echo "== Changes from $SRC to $DST (src, commands.json, package files):"
+changes=$(diff -r --brief "$DST/src" "$SRC/src" 2>&1 || true)
+for f in package.json bun.lock commands.json tsconfig.json; do
+  cmp -s "$DST/$f" "$SRC/$f" 2>/dev/null || changes+=$'\n'"Changed: $f"
+done
+if [[ -z "${changes//[$'\n ']/}" ]]; then
+  echo "   (no source changes)"
+else
+  echo "$changes" | sed 's/^/   /'
+  echo
+  echo "   Full diff: diff -ru $DST/src $SRC/src | less"
+fi
+echo "   Git: $(git -C "$SRC" log -1 --format='%h %s' 2>/dev/null || echo '?') $( [[ -n "$(git -C "$SRC" status --porcelain 2>/dev/null)" ]] && echo '(+ uncommitted changes)')"
+echo
+
+if [[ "${1:-}" != "--yes" ]]; then
+  read -r -p "Deploy this and restart the bot and runners (in-progress runs are stopped)? [y/N] " ok
+  [[ "$ok" == [yY] ]] || { echo "Not deployed."; exit 1; }
+fi
+
+# --copy-links: never carry a symlink pointing back into tom's home.
+rsync -a --delete --copy-links --chown=root:root --chmod=D755,F644 \
+  "${ITEMS[@]/#/$SRC/}" "$DST/"
+chmod -R go-w "$DST"
+
+systemctl restart claude-runner-tom claude-runner-work
+systemctl restart claude-discord-bot
+sleep 3
+for u in claude-runner-tom claude-runner-work claude-discord-bot; do
+  printf '   %-22s %s\n' "$u" "$(systemctl is-active "$u")"
+done
+echo "Deployed. Logs: journalctl -u claude-discord-bot -u claude-runner-tom -u claude-runner-work -f"

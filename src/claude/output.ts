@@ -43,7 +43,15 @@ export interface RunOutputOptions {
   isNewSession: boolean;
   /** Used to show paths relative to the channel folder. */
   workingDir?: string;
+  /**
+   * Show the log inside the status message (latest lines, edited in place)
+   * instead of a log thread. Needed when running inside a thread, because
+   * Discord can't nest threads.
+   */
+  inlineLog?: boolean;
 }
+
+const INLINE_LOG_MAX = 1700;
 
 export class RunOutput {
   private chain: Promise<void> = Promise.resolve();
@@ -256,12 +264,29 @@ export class RunOutput {
       : `🧠 Working… ${steps}${model}${where}`;
   }
 
+  /** Status line, plus (inline mode) the tail of the log underneath it. */
+  private statusContent(finalIcon?: string): string {
+    const head = this.statusText(finalIcon);
+    if (!this.opts.inlineLog || this.entries.length === 0) return head;
+    const lines = this.entries.map((e) => e.text).join("\n").split("\n");
+    const kept: string[] = [];
+    let len = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!.length > 300 ? `${lines[i]!.slice(0, 299)}…` : lines[i]!;
+      if (len + line.length + 1 > INLINE_LOG_MAX) break;
+      kept.unshift(line);
+      len += line.length + 1;
+    }
+    const cut = kept.length < lines.length ? "-# …earlier steps hidden\n" : "";
+    return `${head}\n${cut}${kept.join("\n")}`;
+  }
+
   private async updateStatus(finalIcon?: string): Promise<void> {
     if (!this.status) return;
-    const text = this.statusText(finalIcon);
+    const text = this.statusContent(finalIcon);
     if (text === this.lastStatusText) return;
     this.lastStatusText = text;
-    await this.status.edit({ content: text, embeds: [] });
+    await this.status.edit({ content: text, embeds: [], allowedMentions: { parse: [] } });
   }
 
   /** Bring the status message and log thread in line with `entries`. */
@@ -273,14 +298,15 @@ export class RunOutput {
     }
 
     if (!this.status) {
+      const content = this.statusContent();
       this.status = await this.opts.channel.send({
-        content: this.statusText(),
+        content,
         allowedMentions: { parse: [] },
       });
-      this.lastStatusText = this.status.content;
+      this.lastStatusText = content;
     }
 
-    if (!this.thread && !this.threadFailed) {
+    if (!this.opts.inlineLog && !this.thread && !this.threadFailed) {
       try {
         this.thread = await this.status.startThread({
           name: truncate(this.opts.threadName.replace(/\s+/g, " ") || "Claude", 90),

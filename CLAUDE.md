@@ -8,21 +8,45 @@ This is **Tom's personal fork** of the claude-code-discord-bot, customized for r
 
 ### Key Customizations from Upstream
 
-The original bot used an MCP-based permission system (`--permission-prompt-tool`) that would prompt for approval via Discord. **This didn't work reliably** - the MCP permission server had issues and added complexity.
-
-**Our approach:** Since only `ALLOWED_USER_ID` (Tom) can trigger the bot anyway, we bypass the broken MCP permission system and pre-approve common tools directly via `--allowedTools`:
+**Normal channels** pre-approve common tools via `--allowedTools` (only `ALLOWED_USER_ID` can trigger the bot):
 
 ```bash
 --allowedTools Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task
 ```
 
-This is simpler and more reliable. Security is enforced at the Discord level (only Tom's account can use the bot).
+**Strict channels** (`#work`, plus any listed in the `STRICT_CHANNELS` env var; `work` can't be removed) read text written by other people (Jira, PR comments) while holding work credentials, so they guard against prompt injection:
+- Only read-only tools are pre-approved (`STRICT_ALLOWED_TOOLS` in `src/utils/channel-policy.ts`: Read/Glob/Grep, `git status/log/diff/show`, `gh pr view/list/diff/checks`). Never add anything that writes, deletes or makes network requests (WebFetch can exfiltrate).
+- Everything else goes through `--permission-prompt-tool mcp__discord-permissions__approve_tool`. The bot's MCP server (`src/mcp/`, loopback-only on `MCP_SERVER_PORT`, default 3001) posts the full tool input in Discord and waits up to 3 minutes for Tom's ✅. Any failure, timeout or ❌ = deny. Long inputs are attached as a file, never truncated.
+- Claude Code connects to the MCP server over HTTP directly (inline `--mcp-config` JSON, `type: "http"`). The old stdio bridge (`mcp-bridge.cjs`) split JSON messages, which is why the MCP approval system used to be unreliable; it's been removed.
+- Raw output isn't written to `log.txt`, and tool inputs aren't logged to the journal.
+
+### Threads
+
+- **A thread routes like its parent channel**: name, runner, folder and permission policy all come from the parent (`src/bot/channel-info.ts`). A thread's own name never matters, so a thread in #work is always strict.
+- **Each thread has its own Claude session**, because sessions are keyed by Discord channel ID and threads have their own IDs. `/clear` in a thread resets only that thread.
+- **Thread-per-message channels** (`THREAD_CHANNELS`, default `work`): every top-level message starts a thread named after its first line, and the run happens inside it. If the thread can't be created, nothing runs.
+- **Inside a thread the tool log is inline** (`RunOutput` `inlineLog`): the status message shows the latest log lines, edited in place, because Discord can't nest threads.
+- The #work task/worktree conventions live in the work channel's CLAUDE.md (source: `deploy/work-CLAUDE.md`, installed to `/home/work/discord-claude-integration/work/CLAUDE.md`).
+
+### Isolation: who runs what
+
+| Piece | Unix user | Code | Notes |
+|---|---|---|---|
+| Discord bot (`claude-discord-bot.service`) | `claudebot` | `/opt/claude-discord-bot` (root-owned) | Can't read either home folder. Config in `/etc/claude-discord-bot/env` (root-only), state in `/var/lib/claude-discord-bot` |
+| Home runner (`claude-runner-tom.service`) | `tom` | same | Runs Claude for every channel except #work, in `/home/tom/discord-claude-integration/<channel>` |
+| Work runner (`claude-runner-work.service`) | `work` | same | Runs Claude for #work in `/home/work/discord-claude-integration/work`. systemd sandbox: can't see `/home/tom`, `/mnt`, `/DATA`; read-only except `/home/work`. Refuses non-strict requests itself (`RUNNER_STRICT=1`) |
+
+- The bot never spawns Claude itself. It sends a JSON request over the runner's Unix socket (`src/claude/runner-client.ts` → `src/runner/runner.ts`), and the runner runs `claude` as its own user and streams output back. Closing the connection kills the run. The runner also downloads Discord attachments into the channel folder.
+- Sockets live in `/run/claude-runner-{tom,work}/` (mode 0750). Only `claudebot` is in both groups; **`tom` can't reach the work runner**, so a compromise of `tom` (or Plex/*arr, which also run as uid 1000) can't drive work Claude.
+- Code only reaches `/opt` through `sudo claude-bot-deploy` (`deploy/claude-bot-deploy`), which shows what changed and asks first. Editing files here changes nothing until deployed.
+- Setup from scratch: `sudo bash deploy/setup-isolation.sh` (idempotent, ends with PASS/FAIL checks, including inside the work sandbox).
+- Root still beats all of this (container escape, captured sudo password).
 
 ### Other Customizations
 
 - **Duplicate message detection**: The "Session Complete" embed now detects when its result matches the last Claude text message, avoiding redundant content
 - **Systemd service file**: Included `claude-discord-bot.service` for running as a background service on atomserver
-- **Removed MCP config generation**: No longer creates session-specific MCP configs in /tmp
+- **MCP config generation**: Only for strict channels (see above)
 
 ## Planned Development
 
@@ -113,20 +137,18 @@ Required environment variables:
 
 ## Deployment on atomserver
 
-The bot runs as a systemd service:
+Three systemd services (unit files in `deploy/`): `claude-discord-bot`, `claude-runner-tom`, `claude-runner-work`.
 
 ```bash
-# Check status
-sudo systemctl status claude-discord-bot
+# Deploy code changes from this checkout (shows the diff, asks, restarts all three)
+sudo claude-bot-deploy
 
-# View logs
-sudo journalctl -u claude-discord-bot -f
-
-# Restart after code changes
-sudo systemctl restart claude-discord-bot
+# Status / logs
+systemctl status claude-discord-bot claude-runner-tom claude-runner-work
+sudo journalctl -u claude-discord-bot -u claude-runner-tom -u claude-runner-work -f
 ```
 
-The service file is at `/etc/systemd/system/claude-discord-bot.service` (copy from `claude-discord-bot.service` in this repo if reinstalling).
+The bot's `.env` here no longer holds the Discord token; the live config is `/etc/claude-discord-bot/env`.
 
 ## Environment
 

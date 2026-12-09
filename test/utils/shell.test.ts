@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { escapeShellString, buildClaudeCommand, parseModelPrefix } from '../../src/utils/shell.js';
+import { escapeShellString, buildClaudeArgs, parseModelPrefix } from '../../src/utils/shell.js';
 
 describe('escapeShellString', () => {
   it('should wrap simple strings in single quotes', () => {
@@ -23,28 +23,24 @@ describe('escapeShellString', () => {
   });
 });
 
-describe('buildClaudeCommand', () => {
-  it('should build basic command without session ID', () => {
-    const command = buildClaudeCommand('/test/dir', 'hello world');
-    expect(command).toBe("cd /test/dir && claude --output-format stream-json --model sonnet -p 'hello world' --verbose --allowedTools Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task");
+const HOME_TOOLS = "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task";
+
+describe('buildClaudeArgs', () => {
+  it('builds basic args without a session', () => {
+    expect(buildClaudeArgs()).toEqual(["--output-format", "stream-json", "--model", "sonnet", "--verbose", "--allowedTools", HOME_TOOLS]);
   });
 
-  it('should build command with session ID', () => {
-    const command = buildClaudeCommand('/test/dir', 'hello world', 'session-123');
-    expect(command).toBe("cd /test/dir && claude --resume session-123 --output-format stream-json --model sonnet -p 'hello world' --verbose --allowedTools Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task");
+  it('resumes a session and uses the given model', () => {
+    expect(buildClaudeArgs('session-123', undefined, 'opus')).toEqual(["--resume", "session-123", "--output-format", "stream-json", "--model", "opus", "--verbose", "--allowedTools", HOME_TOOLS]);
   });
 
-  it('should properly escape prompt with special characters', () => {
-    const command = buildClaudeCommand('/test/dir', "don't use this");
-    expect(command).toBe("cd /test/dir && claude --output-format stream-json --model sonnet -p 'don'\\''t use this' --verbose --allowedTools Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task");
-  });
-
-  it('should handle complex prompts', () => {
-    const prompt = "Fix the bug in 'config.js' and don't break anything";
-    const command = buildClaudeCommand('/project/path', prompt, 'abc-123');
-    expect(command).toBe("cd /project/path && claude --resume abc-123 --output-format stream-json --model sonnet -p 'Fix the bug in '\\''config.js'\\'' and don'\\''t break anything' --verbose --allowedTools Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task");
+  it('never includes the prompt or a shell (the runner adds -p)', () => {
+    const args = buildClaudeArgs('s', { channelId: 'c', channelName: 'atomserver', userId: 'u' });
+    expect(args).not.toContain('-p');
+    expect(args.join(' ')).not.toMatch(/\bcd\b|&&/);
   });
 });
+
 describe('parseModelPrefix', () => {
   it('returns no model when there is no prefix', () => {
     expect(parseModelPrefix('hello #opus')).toEqual({ prompt: 'hello #opus' });
@@ -68,8 +64,56 @@ describe('parseModelPrefix', () => {
   });
 });
 
-describe('buildClaudeCommand model override', () => {
-  it('uses the given model instead of the default', () => {
-    expect(buildClaudeCommand('/d', 'hi', undefined, undefined, 'opus')).toContain('--model opus -p');
+describe('buildClaudeArgs in strict channels', () => {
+  const ctx = { channelId: 'c1', channelName: 'work', userId: 'u1', messageId: 'm1' };
+  const valueOf = (args: string[], flag: string) => args[args.indexOf(flag) + 1];
+
+  it('pre-approves only read tools and routes the rest to Discord approval', () => {
+    const args = buildClaudeArgs(undefined, ctx);
+    expect(valueOf(args, '--permission-mode')).toBe('manual');
+    expect(valueOf(args, '--permission-prompt-tool')).toBe('mcp__discord-permissions__approve_tool');
+    const allowed = valueOf(args, '--allowedTools')!.split(',');
+    expect(allowed).toContain('Read');
+    expect(allowed).toContain('Bash(git status:*)');
+    for (const t of ['Bash', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'Task', 'Agent']) {
+      expect(allowed).not.toContain(t);
+    }
+    expect(allowed.some((t: string) => /push|commit|fetch|pull|branch|gh api/.test(t))).toBe(false);
+  });
+
+  it('points the inline MCP config at the loopback approval server with the channel as headers', () => {
+    const cfg = JSON.parse(valueOf(buildClaudeArgs(undefined, ctx), '--mcp-config')!);
+    const server = cfg.mcpServers['discord-permissions'];
+    expect(server.type).toBe('http');
+    expect(server.url).toBe('http://127.0.0.1:3001/mcp');
+    expect(server.headers).toEqual({ 'X-Discord-Channel-Id': 'c1', 'X-Discord-Channel-Name': 'work', 'X-Discord-User-Id': 'u1', 'X-Discord-Message-Id': 'm1' });
+  });
+
+  it('matches the channel name case-insensitively', () => {
+    expect(buildClaudeArgs(undefined, { ...ctx, channelName: 'Work' })).toContain('--permission-prompt-tool');
+  });
+
+  it('cannot be switched off via STRICT_CHANNELS', () => {
+    const prev = process.env.STRICT_CHANNELS;
+    process.env.STRICT_CHANNELS = 'other';
+    try {
+      expect(buildClaudeArgs(undefined, ctx)).toContain('--permission-prompt-tool');
+      expect(buildClaudeArgs(undefined, { ...ctx, channelName: 'other' })).toContain('--permission-prompt-tool');
+    } finally {
+      if (prev === undefined) delete process.env.STRICT_CHANNELS; else process.env.STRICT_CHANNELS = prev;
+    }
+  });
+
+  it('leaves other channels unchanged', () => {
+    expect(buildClaudeArgs(undefined, { ...ctx, channelName: 'atomserver' })).toEqual(buildClaudeArgs());
+  });
+});
+
+describe('runnerFor', () => {
+  it('sends strict channels to the work runner and everything else home', async () => {
+    const { runnerFor } = await import('../../src/utils/channel-policy.js');
+    expect(runnerFor('work')).toBe('work');
+    expect(runnerFor('atomserver')).toBe('home');
+    expect(runnerFor(undefined)).toBe('home');
   });
 });

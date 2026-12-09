@@ -58,7 +58,7 @@ export class MCPPermissionServer {
     // Handle MCP requests (stateless mode)
     this.app.post('/mcp', async (req, res) => {
       try {
-        console.log('MCP request received:', req.body);
+        console.log('MCP request received:', req.body?.method);
         console.log('MCP request headers:', {
           'x-discord-channel-id': req.headers['x-discord-channel-id'],
           'x-discord-channel-name': req.headers['x-discord-channel-name'],
@@ -89,17 +89,18 @@ export class MCPPermissionServer {
             }).optional().describe('Discord context for permission decision'),
           },
           async ({ tool_name, input, discord_context }) => {
-            console.log('MCP Server: Permission request received:', { tool_name, input, discord_context });
+            console.log('MCP Server: Permission request received:', tool_name);
             
-            // Use discord_context from parameters, or fall back to headers
-            let effectiveDiscordContext = discord_context || discordContextFromHeaders;
+            // Only trust the context the bot itself put in the MCP config (sent as
+            // headers by the bridge), never a value supplied in the tool call.
+            const effectiveDiscordContext = discordContextFromHeaders;
             
             console.log('MCP Server: Effective Discord context:', effectiveDiscordContext);
             
             try {
               const decision = await this.permissionManager.requestApproval(tool_name, input, effectiveDiscordContext);
               
-              console.log('MCP Server: Permission decision:', decision);
+              console.log('MCP Server: Permission decision:', decision.behavior);
               
               return {
                 content: [
@@ -201,7 +202,8 @@ export class MCPPermissionServer {
 
   async start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.server = this.app.listen(this.port, (err?: Error) => {
+      // Loopback only: nothing on the LAN should reach the approval server.
+      this.server = this.app.listen(this.port, '127.0.0.1', (err?: Error) => {
         if (err) {
           reject(err);
         } else {

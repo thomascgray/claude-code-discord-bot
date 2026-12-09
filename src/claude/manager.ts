@@ -1,10 +1,35 @@
-import { spawn } from "child_process";
 import * as path from "path";
 import * as fs from "fs";
 import { RunOutput } from "./output.js";
 import type { SDKMessage } from "../types/index.js";
-import { buildClaudeCommand, type DiscordContext } from "../utils/shell.js";
+import { buildClaudeArgs, type DiscordContext } from "../utils/shell.js";
 import { DatabaseManager } from "../db/database.js";
+import { isStrictChannel, runnerFor, type RunnerName } from "../utils/channel-policy.js";
+import { RunnerProcess } from "./runner-client.js";
+import type { RunRequest } from "../runner/runner.js";
+
+/** Starts a claude run on a runner; swappable for tests. */
+export type StartRun = (runner: RunnerName, request: RunRequest) => RunnerProcess;
+
+export interface RunnerConfig {
+  /** Socket per runner, e.g. { home: "/run/claude-runner-tom/runner.sock", work: ... } */
+  sockets: Record<RunnerName, string>;
+  /** Folder each runner keeps channel folders in (display only; the runner decides). */
+  bases: Record<RunnerName, string>;
+}
+
+export function defaultRunnerConfig(homeBase: string): RunnerConfig {
+  return {
+    sockets: {
+      home: process.env.RUNNER_SOCKET_HOME || "/run/claude-runner-tom/runner.sock",
+      work: process.env.RUNNER_SOCKET_WORK || "/run/claude-runner-work/runner.sock",
+    },
+    bases: {
+      home: homeBase,
+      work: process.env.WORK_BASE_FOLDER || "/home/work/discord-claude-integration",
+    },
+  };
+}
 
 export class ClaudeManager {
   private db: DatabaseManager;
@@ -18,14 +43,19 @@ export class ClaudeManager {
     }
   >();
 
-  constructor(private baseFolder: string) {
+  private runners: RunnerConfig;
+  private startRun: StartRun;
+
+  constructor(private baseFolder: string, runners?: RunnerConfig, startRun?: StartRun) {
+    this.runners = runners ?? defaultRunnerConfig(baseFolder);
+    this.startRun = startRun ?? ((runner, request) => new RunnerProcess(this.runners.sockets[runner], request));
     this.db = new DatabaseManager();
     // Clean up old sessions on startup
     this.db.cleanupOldSessions();
   }
 
   getWorkingDir(channelName: string): string {
-    return path.join(this.baseFolder, channelName);
+    return path.join(this.runners.bases[runnerFor(channelName)], channelName);
   }
 
   hasActiveProcess(channelId: string): boolean {
@@ -90,28 +120,30 @@ export class ClaudeManager {
     sessionId: string | undefined,
     output: RunOutput,
     discordContext?: DiscordContext,
-    model?: string
+    model?: string,
+    attachments?: { name: string; url: string }[]
   ): Promise<void> {
     this.channelNames.set(channelId, channelName);
-    const workingDir = path.join(this.baseFolder, channelName);
-    console.log(`Running Claude Code in: ${workingDir}`);
+    const runner = runnerFor(channelName);
+    const strict = isStrictChannel(channelName);
+    // Always pass the real channel name: it decides the permission policy.
+    const context: DiscordContext | undefined = discordContext
+      ? { ...discordContext, channelId, channelName }
+      : strict ? { channelId, channelName, userId: "" } : undefined;
+    const args = buildClaudeArgs(sessionId, context, model);
+    // The prompt (work text) isn't logged for strict channels.
+    console.log(`Running Claude for #${channelName} on the ${runner} runner` + (strict ? "" : `: ${JSON.stringify(args)}`));
 
-    if (!fs.existsSync(workingDir)) {
-      throw new Error(`Working directory does not exist: ${workingDir}`);
-    }
-
-    const commandString = buildClaudeCommand(workingDir, prompt, sessionId, discordContext, model);
-    console.log(`Running command: ${commandString}`);
-
-    const claude = spawn("/bin/bash", ["-c", commandString], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        SHELL: "/bin/bash",
-      },
+    const claude = this.startRun(runner, {
+      channel: channelName,
+      args,
+      prompt,
+      messageId: attachments?.length ? discordContext?.messageId : undefined,
+      attachments,
     });
-
-    console.log(`Claude process spawned with PID: ${claude.pid}`);
+    claude.on("attachments", (paths: string[]) => {
+      output.addInfo(`📎 ${paths.map((p) => `\`${p}\``).join(", ")}`);
+    });
 
     const channelProcess = this.channelProcesses.get(channelId);
     if (channelProcess) {
@@ -143,14 +175,17 @@ export class ClaudeManager {
       claude.kill("SIGTERM");
     }, 5 * 60 * 1000);
 
-    claude.stdout.on("data", (data) => {
+    claude.stdout.on("data", (data: Buffer) => {
       const rawData = data.toString();
 
-      try {
-        fs.appendFileSync(path.join(process.cwd(), 'log.txt'),
-          `[${new Date().toISOString()}] Channel: ${channelId}\n${rawData}\n---\n`);
-      } catch (error) {
-        console.error("Error writing to log.txt:", error);
+      // Strict channels (work data) are never written to the raw log.
+      if (!strict) {
+        try {
+          fs.appendFileSync(path.join(process.cwd(), 'log.txt'),
+            `[${new Date().toISOString()}] Channel: ${channelId}\n${rawData}\n---\n`);
+        } catch (error) {
+          console.error("Error writing to log.txt:", error);
+        }
       }
 
       buffer += rawData;
@@ -193,13 +228,13 @@ export class ClaudeManager {
       }
     });
 
-    claude.stderr.on("data", (data) => {
+    claude.stderr.on("data", (data: Buffer) => {
       const stderrOutput = data.toString();
       console.error("Claude stderr:", stderrOutput);
       output.handleStderr(stderrOutput);
     });
 
-    claude.on("close", (code, signal) => {
+    claude.on("close", (code: number | null, signal: string | null) => {
       console.log(`Claude process exited with code ${code} (signal ${signal})`);
       clearTimeout(timeout);
       if (!gotResult) {
@@ -212,7 +247,7 @@ export class ClaudeManager {
       release();
     });
 
-    claude.on("error", (error) => {
+    claude.on("error", (error: Error) => {
       console.error("Claude process error:", error);
       clearTimeout(timeout);
       output.fail(`Couldn't run Claude Code: ${error.message}`);

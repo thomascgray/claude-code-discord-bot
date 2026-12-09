@@ -5,9 +5,10 @@ import {
 import type { ClaudeManager } from '../claude/manager.js';
 import { CommandHandler } from './commands.js';
 import type { MCPPermissionServer } from '../mcp/server.js';
-import { downloadAttachments } from '../utils/attachments.js';
 import { parseModelPrefix } from '../utils/shell.js';
 import { RunOutput } from '../claude/output.js';
+import { resolveChannel, threadTitle } from './channel-info.js';
+import { startsThreadPerMessage } from '../utils/channel-policy.js';
 
 export class DiscordBot {
   public client: Client; // Make public so MCP server can access it
@@ -55,6 +56,15 @@ export class DiscordBot {
       await this.handleMessage(message);
     });
 
+    // Join new threads so messages in them reach the bot (no-op for threads it made).
+    this.client.on("threadCreate", async (thread: any) => {
+      try {
+        if (thread.joinable && !thread.joined) await thread.join();
+      } catch (error) {
+        console.error("Could not join thread:", error);
+      }
+    });
+
     // Handle reactions for MCP approval
     this.client.on("messageReactionAdd", async (reaction, user) => {
       await this.handleReactionAdd(reaction, user);
@@ -97,26 +107,14 @@ export class DiscordBot {
       return;
     }
 
-    const channelId = message.channelId;
+    const where = resolveChannel(message.channel);
+    const channelName = where.name;
 
-    // Atomic check-and-lock: if channel is already processing, skip
-    if (this.claudeManager.hasActiveProcess(channelId)) {
-      console.log(
-        `Channel ${channelId} is already processing, skipping new message`
-      );
-      return;
-    }
-
-    const channelName =
-      message.channel && "name" in message.channel
-        ? message.channel.name
-        : "default";
-    
     // Don't run in general channel
     if (channelName === "general") {
       return;
     }
-    
+
     // Optional per-message model override, e.g. "#opus what's using all the RAM?"
     const { model, prompt: userPrompt } = parseModelPrefix(message.content);
     if (model && !userPrompt.trim() && message.attachments.size === 0) {
@@ -124,20 +122,50 @@ export class DiscordBot {
       return;
     }
 
+    // In thread-per-message channels (#work), a top-level message becomes a
+    // new thread, and the run (and its session) lives in that thread.
+    let runChannel = message.channel;
+    let inThread = where.isThread;
+    if (!where.isThread && startsThreadPerMessage(channelName)) {
+      try {
+        const firstAttachment = message.attachments?.first?.()?.name;
+        runChannel = await message.startThread({
+          name: threadTitle(userPrompt || firstAttachment || ""),
+          autoArchiveDuration: 10080, // a week
+        });
+        inThread = true;
+      } catch (error) {
+        console.error("Could not start a thread for the message:", error);
+        await message.reply({ content: "❌ Couldn't start a thread for this message, so I didn't run it.", allowedMentions: { parse: [] } });
+        return;
+      }
+    }
+
+    const channelId = runChannel.id;
+
+    // Atomic check-and-lock: if channel/thread is already processing, skip
+    if (this.claudeManager.hasActiveProcess(channelId)) {
+      console.log(
+        `Channel ${channelId} is already processing, skipping new message`
+      );
+      await message.react("⏳").catch(() => {});
+      return;
+    }
+
     const sessionId = this.claudeManager.getSessionId(channelId);
 
-    console.log(`Received message in channel: ${channelName} (${channelId})`);
-    console.log(`Message content: ${message.content}`);
+    console.log(`Received message in #${channelName}${inThread ? ` (thread ${channelId})` : ` (${channelId})`}`);
     console.log(`Existing session ID: ${sessionId || "none"}`);
 
     const workingDir = this.claudeManager.getWorkingDir(channelName);
     const output = new RunOutput({
-      channel: message.channel,
+      channel: runChannel,
       userMessage: message,
       threadName: userPrompt || "Claude",
       model,
       isNewSession: !sessionId,
       workingDir,
+      inlineLog: inThread,
     });
 
     // Reserve the channel straight away so a second message can't start a parallel run.
@@ -151,21 +179,14 @@ export class DiscordBot {
         messageId: message.id,
       };
 
-      // Download any Discord attachments into the channel's working dir and
-      // append their paths to the prompt so Claude can Read them.
-      let promptForClaude = userPrompt;
-      if (message.attachments && message.attachments.size > 0) {
-        const attachmentPaths = await downloadAttachments(message, workingDir);
-        if (attachmentPaths.length > 0) {
-          const fileList = attachmentPaths.map((p) => `- ${p}`).join("\n");
-          promptForClaude =
-            `${userPrompt}\n\nFiles attached to this Discord message (paths relative to working dir):\n${fileList}`.trim();
-          output.addInfo(`📎 ${attachmentPaths.map((p) => `\`${p}\``).join(", ")}`);
-        }
-      }
+      // The runner downloads attachments into the channel folder (as its own
+      // user) and tells Claude where they are.
+      const attachments = message.attachments
+        ? Array.from(message.attachments.values()).map((a: any) => ({ name: String(a.name || "file"), url: String(a.url) }))
+        : [];
 
       await this.claudeManager.runClaudeCode(
-        channelId, channelName, promptForClaude, sessionId, output, discordContext, model
+        channelId, channelName, userPrompt, sessionId, output, discordContext, model, attachments
       );
     } catch (error) {
       console.error("Error running Claude Code:", error);
