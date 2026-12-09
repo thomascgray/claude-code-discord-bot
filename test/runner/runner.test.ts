@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateRequest } from '../../src/runner/runner.js';
+import { validateRequest, uniqueFilename } from '../../src/runner/runner.js';
 import { buildClaudeArgs } from '../../src/utils/shell.js';
 
 const ctx = { channelId: 'c1', channelName: 'work', userId: 'u1' };
@@ -38,5 +38,22 @@ describe('runner validateRequest', () => {
 
   it('home runner accepts normal args', () => {
     expect(validateRequest(req({ channel: 'atomserver', args: buildClaudeArgs() }), false)).toBeNull();
+  });
+});
+
+describe('runner uniqueFilename', () => {
+  it('keeps distinct names and de-duplicates repeated ones', () => {
+    const used = new Set<string>();
+    expect(uniqueFilename('image.png', used)).toBe('image.png');
+    expect(uniqueFilename('image.png', used)).toBe('image-2.png');
+    expect(uniqueFilename('image.png', used)).toBe('image-3.png');
+    expect(uniqueFilename('notes.txt', used)).toBe('notes.txt');
+    expect(uniqueFilename('README', used)).toBe('README');
+    expect(uniqueFilename('README', used)).toBe('README-2');
+  });
+
+  it('does not collide with a real file already named like the suffixed one', () => {
+    const used = new Set<string>(['a.png', 'a-2.png']);
+    expect(uniqueFilename('a.png', used)).toBe('a-3.png');
   });
 });

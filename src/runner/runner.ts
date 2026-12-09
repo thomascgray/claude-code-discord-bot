@@ -68,9 +68,30 @@ function sanitizeFilename(name: string): string {
   return base.length > 0 ? base.slice(0, 200) : "file";
 }
 
+/**
+ * Pick a name not already used by another attachment on the same message.
+ * Discord clients often send several files with the same name (pasted
+ * screenshots are all "image.png"), which used to overwrite each other.
+ * "image.png" -> "image.png", "image-2.png", "image-3.png".
+ */
+export function uniqueFilename(name: string, used: Set<string>): string {
+  let candidate = name;
+  if (used.has(candidate)) {
+    const ext = path.extname(name);
+    const stem = ext ? name.slice(0, -ext.length) : name;
+    let n = 2;
+    do {
+      candidate = `${stem}-${n++}${ext}`;
+    } while (used.has(candidate));
+  }
+  used.add(candidate);
+  return candidate;
+}
+
 async function downloadAttachments(cwd: string, messageId: string, items: { name: string; url: string }[]): Promise<string[]> {
   const out: string[] = [];
   const dir = path.join(cwd, ".attachments", messageId);
+  const used = new Set<string>();
   for (const item of items.slice(0, 10)) {
     try {
       const url = new URL(String(item.url));
@@ -80,7 +101,7 @@ async function downloadAttachments(cwd: string, messageId: string, items: { name
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length > MAX_ATTACHMENT_BYTES) continue;
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const name = sanitizeFilename(String(item.name || "file"));
+      const name = uniqueFilename(sanitizeFilename(String(item.name || "file")), used);
       fs.writeFileSync(path.join(dir, name), buf, { mode: 0o600 });
       out.push(path.join(".attachments", messageId, name));
     } catch (error) {
