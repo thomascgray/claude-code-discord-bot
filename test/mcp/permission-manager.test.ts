@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { PermissionManager } from '../../src/mcp/permission-manager.js';
+import { setRemark, clearRemark } from '../../src/mcp/remarks.js';
 
 const work = { channelId: 'c1', channelName: 'work', userId: 'u1' };
 
@@ -46,6 +47,35 @@ describe('PermissionManager in strict channels', () => {
     const d = await p;
     expect(d.behavior).toBe('allow');
     expect(d.updatedInput).toEqual({ command: 'git push' });
+  });
+
+  it('shows Claude\'s remark as a quote, its Bash description with 💡, and the footer as subtext', async () => {
+    const pm = new PermissionManager();
+    const { bot, sent } = fakeBot();
+    pm.setDiscordBot(bot);
+    setRemark('c1', 'Pushing the fix\nto the ticket branch.');
+    const p = pm.requestApproval('Bash', { command: 'git push', description: 'Push branch' }, work);
+    await flush(); await flush();
+    const content: string = sent[0].msg.content;
+    expect(content).toContain('> Pushing the fix\n> to the ticket branch.');
+    expect(content).toContain('\n💡 Push branch');
+    expect(content).not.toContain("Claude's description");
+    expect(content).toMatch(/\n-# React ✅ to allow this once/);
+    pm.handleApprovalReaction('c1', sent[0].m.id, 'u1', false);
+    await p;
+    clearRemark('c1');
+  });
+
+  it('shows no quote when Claude said nothing before the tool call', async () => {
+    const pm = new PermissionManager();
+    const { bot, sent } = fakeBot();
+    pm.setDiscordBot(bot);
+    clearRemark('c1');
+    const p = pm.requestApproval('Edit', { file_path: 'a.ts' }, work);
+    await flush(); await flush();
+    expect(sent[0].msg.content).not.toContain('> ');
+    pm.handleApprovalReaction('c1', sent[0].m.id, 'u1', false);
+    await p;
   });
 
   it('denies without a bot, and when posting the request fails', async () => {

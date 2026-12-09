@@ -70,6 +70,14 @@ export function formatToolCall(
   }
 }
 
+/** Discord subtext ("-# ", small grey text) on every line, for low-importance noise. */
+export function subtext(text: string): string {
+  return text
+    .split("\n")
+    .map((l) => (l.trim() ? `-# ${l.replace(/^\s+/, "")}` : l))
+    .join("\n");
+}
+
 /** Quote a block of text with Discord's "> " prefix, truncated. */
 export function quote(text: string, max: number): string {
   return truncate(text, max)

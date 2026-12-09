@@ -3,6 +3,8 @@ import type { PermissionDecision } from './permissions.js';
 import { generateRequestId, formatToolForDiscord, requiresApproval } from './discord-context.js';
 import { approveToolRequest } from './permissions.js';
 import { isStrictChannel, STRICT_APPROVAL_TIMEOUT_MS } from '../utils/channel-policy.js';
+import { quote, subtext } from '../utils/format.js';
+import { consumeRemark } from './remarks.js';
 
 const DENY = (message: string): PermissionDecision => ({ behavior: 'deny', message });
 
@@ -187,11 +189,16 @@ export class PermissionManager {
     const isBash = toolName === 'Bash' && typeof input?.command === 'string';
     const body = isBash ? input.command : JSON.stringify(input, null, 2);
     const lang = isBash ? 'sh' : 'json';
+    // Claude's own words about this call, shown as a block quote. The Bash
+    // `description` is Claude's claim, not verified against the command, so it
+    // gets a 💡 marker rather than a label. The code block below is what runs.
+    const remark = consumeRemark(pending.discordContext.channelId);
+    const why = remark ? `\n${quote(remark, 400)}` : '';
     const desc = isBash && typeof input.description === 'string'
-      ? `\n*Claude's description (may not match the command):* ${input.description.replace(/[\r\n]+/g, ' ').slice(0, 200)}`
+      ? `\n💡 ${input.description.replace(/[\r\n]+/g, ' ').slice(0, 200)}`
       : '';
-    const head = `🔐 **Approve \`${toolName}\`?**${desc}`;
-    const foot = `React ✅ to allow this once, ❌ to deny. No reaction within ${minutes} min = denied.`;
+    const head = `🔐 **Approve \`${toolName}\`?**${why}${desc}`;
+    const foot = subtext(`React ✅ to allow this once, ❌ to deny. No reaction within ${minutes} min = denied.`);
     const inline = `${head}\n\`\`\`${lang}\n${codeSafe(body)}\n\`\`\`\n${foot}`;
     if (inline.length <= 1900) {
       return { content: inline, allowedMentions: { parse: [] } };

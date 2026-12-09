@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { RunOutput } from '../../src/claude/output.js';
+import { consumeRemark } from '../../src/mcp/remarks.js';
 
 /** Minimal fake of the discord.js objects RunOutput touches. */
 function fakeDiscord() {
@@ -68,18 +69,48 @@ describe('RunOutput', () => {
 
     // Channel: status message + answer. Nothing else.
     expect(d.channelMessages).toHaveLength(2);
-    expect(d.channelMessages[0].content).toMatch(/^🧠 ✅ 2 steps · \d+s · claude-opus$/);
+    expect(d.channelMessages[0].content).toMatch(/^-# 🧠 ✅ 2 steps · \d+s · claude-opus$/);
     expect(d.channelMessages[1].content).toBe('You have 13GB used.');
 
     // Thread: one message holding the whole log.
     expect(d.threadMessages).toHaveLength(1);
     const log = d.threadMessages[0].content;
-    expect(log).toContain('🔄 Continuing session · claude-opus');
-    expect(log).toContain('💭\n> Let me check memory.');
+    expect(log).toContain('-# 🔄 Continuing session · claude-opus');
+    expect(log).toContain('-# 💭 Let me check memory.');
     expect(log).toContain('💬 Checking free memory.');
-    expect(log).toContain('✅ Bash `free -h`');
-    expect(log).toContain('❌ Read `./notes.md`\n   ↳ *File not found*');
+    expect(log).toContain('-# ✅ Bash `free -h`');
+    expect(log).toContain('-# ❌ Read `./notes.md`\n-# ↳ *File not found*');
     expect(log).not.toContain('13GB');
+  });
+
+  it('hides a 💬 remark from the log once an approval request has shown it', async () => {
+    const d = fakeDiscord();
+    (d.channel as any).id = 'chan-remark';
+    const out = newOutput(d);
+    out.start();
+    out.handleAssistant(assistant({ type: 'text', text: 'Removing the old entry.' }));
+    out.handleAssistant(assistant({ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'rm x' } }));
+    // The permission manager shows the remark in its approval message.
+    expect(consumeRemark('chan-remark')).toBe('Removing the old entry.');
+    out.handleToolResults(toolResult('t1'));
+    out.handleAssistant(assistant({ type: 'text', text: 'Unrelated aside.' }, { type: 'tool_use', id: 't2', name: 'Read', input: { file_path: '/base/atomserver/a' } }));
+    out.handleToolResults(toolResult('t2'));
+    await out.finish(success('Done.'));
+
+    const log = d.threadMessages.map((m) => m.content).join('\n');
+    expect(log).not.toContain('Removing the old entry.');
+    expect(log).toContain('💬 Unrelated aside.');
+    expect(log).toContain('-# ✅ Bash `rm x`');
+  });
+
+  it('keeps the 💬 remark in the log when no approval showed it', async () => {
+    const d = fakeDiscord();
+    (d.channel as any).id = 'chan-remark-2';
+    const out = newOutput(d);
+    out.handleAssistant(assistant({ type: 'text', text: 'Checking disk.' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'df -h' } }));
+    out.handleToolResults(toolResult('t1'));
+    await out.finish(success('Done.'));
+    expect(d.threadMessages.map((m) => m.content).join('\n')).toContain('💬 Checking disk.');
   });
 
   it('splits a long log across several thread messages', async () => {
@@ -129,7 +160,7 @@ describe('RunOutput', () => {
     expect(d.threadMessages).toHaveLength(0);
     for (const m of d.channelMessages) expect(m.startThread).not.toHaveBeenCalled();
     const [status, answer] = d.channelMessages;
-    expect(status.content).toMatch(/^🧠 ✅ 1 step/);
+    expect(status.content).toMatch(/^-# 🧠 ✅ 1 step/);
     expect(status.content).toContain('git status');
     expect(answer.content).toBe('Clean tree.');
   });

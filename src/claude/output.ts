@@ -2,10 +2,11 @@ import {
   DISCORD_MAX,
   firstLine,
   formatToolCall,
-  quote,
   splitForDiscord,
+  subtext,
   truncate,
 } from "../utils/format.js";
+import { clearRemark, setRemark } from "../mcp/remarks.js";
 
 /**
  * Renders one Claude Code run to Discord with as little noise as possible:
@@ -27,6 +28,8 @@ const WORKING = "👀";
 interface LogEntry {
   text: string;
   chunk: number;
+  /** Set on 💬 entries: the remark's text, so it can be hidden if an approval already showed it. */
+  remark?: string;
 }
 
 export interface RunOutputOptions {
@@ -73,6 +76,8 @@ export class RunOutput {
   private startedAt = Date.now();
   private stderrTail = "";
   private done = false;
+  /** Remarks already shown in an approval request; their 💬 log lines are hidden. */
+  private shownInApproval = new Set<string>();
 
   constructor(private opts: RunOutputOptions) {
     this.model = opts.model;
@@ -115,17 +120,23 @@ export class RunOutput {
     for (const block of blocks) {
       if (block.type === "thinking" && block.thinking?.trim()) {
         this.flushPendingText();
-        this.addEntry(`💭\n${quote(block.thinking, 700)}`);
+        this.addEntry(subtext(`💭 ${truncate(block.thinking, 700)}`));
       } else if (block.type === "text" && block.text?.trim()) {
         // Hold text back: if it turns out to be the last thing Claude says, it's
         // the answer and goes in the final message instead of the log.
         this.flushPendingText();
         this.pendingText = block.text;
+        // Lets an approval request for the next tool call explain itself.
+        const text = block.text;
+        setRemark(this.opts.channel.id, text, () => {
+          this.shownInApproval.add(text);
+          this.scheduleFlush();
+        });
       } else if (block.type === "tool_use") {
         this.flushPendingText();
         this.steps++;
         const idx = this.addEntry(
-          `⏳ ${formatToolCall(block.name, block.input, this.opts.workingDir)}`,
+          subtext(`⏳ ${formatToolCall(block.name, block.input, this.opts.workingDir)}`),
           RESULT_RESERVE
         );
         this.toolEntries.set(block.id, idx);
@@ -134,6 +145,7 @@ export class RunOutput {
   }
 
   handleToolResults(parsed: any): void {
+    clearRemark(this.opts.channel.id);
     const content = parsed?.message?.content;
     if (!Array.isArray(content)) return;
 
@@ -148,9 +160,9 @@ export class RunOutput {
           : Array.isArray(result.content)
             ? result.content.map((c: any) => c.text ?? "").join("\n")
             : "";
-        entry.text = entry.text.replace(/^⏳/, "❌") + `\n   ↳ *${firstLine(text, 110) || "error"}*`;
+        entry.text = entry.text.replace(/^-# ⏳/, "-# ❌") + `\n-# ↳ *${firstLine(text, 110) || "error"}*`;
       } else {
-        entry.text = entry.text.replace(/^⏳/, "✅");
+        entry.text = entry.text.replace(/^-# ⏳/, "-# ✅");
       }
       this.scheduleFlush();
     }
@@ -164,6 +176,7 @@ export class RunOutput {
   finish(parsed: any): Promise<void> {
     if (this.done) return this.chain;
     this.done = true;
+    clearRemark(this.opts.channel.id);
 
     const success = parsed?.subtype === "success" && !parsed?.is_error;
     const answer: string = (success ? parsed?.result : "") || this.pendingText || "";
@@ -184,6 +197,7 @@ export class RunOutput {
   fail(reason: string): Promise<void> {
     if (this.done) return this.chain;
     this.done = true;
+    clearRemark(this.opts.channel.id);
 
     this.flushPendingText();
     const stderr = this.stderrTail.trim();
@@ -221,16 +235,17 @@ export class RunOutput {
 
   private flushPendingText(): void {
     if (this.pendingText) {
-      this.addEntry(`💬 ${truncate(this.pendingText, 1500)}`);
+      this.addEntry(`💬 ${truncate(this.pendingText, 1500)}`, 0, this.pendingText);
       this.pendingText = null;
     }
   }
 
-  private addEntry(text: string, reserve = 0): number {
+  private addEntry(text: string, reserve = 0, remark?: string): number {
     if (this.entries.length === 0) {
-      for (const line of this.headerLines) this.pushEntry(line, 0);
+      for (const line of this.headerLines) this.pushEntry(subtext(line), 0);
     }
     const idx = this.pushEntry(text, reserve);
+    if (remark !== undefined) this.entries[idx]!.remark = remark;
     this.scheduleFlush();
     return idx;
   }
@@ -254,6 +269,11 @@ export class RunOutput {
     }, FLUSH_DELAY_MS);
   }
 
+  /** Entries to display: drops remarks an approval request has already shown. */
+  private visibleEntries(): LogEntry[] {
+    return this.entries.filter((e) => e.remark === undefined || !this.shownInApproval.has(e.remark));
+  }
+
   private statusText(finalIcon?: string): string {
     const secs = Math.round((Date.now() - this.startedAt) / 1000);
     const steps = `${this.steps} step${this.steps === 1 ? "" : "s"}`;
@@ -266,9 +286,9 @@ export class RunOutput {
 
   /** Status line, plus (inline mode) the tail of the log underneath it. */
   private statusContent(finalIcon?: string): string {
-    const head = this.statusText(finalIcon);
+    const head = subtext(this.statusText(finalIcon));
     if (!this.opts.inlineLog || this.entries.length === 0) return head;
-    const lines = this.entries.map((e) => e.text).join("\n").split("\n");
+    const lines = this.visibleEntries().map((e) => e.text).join("\n").split("\n");
     const kept: string[] = [];
     let len = 0;
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -320,7 +340,7 @@ export class RunOutput {
 
     if (this.thread) {
       for (let chunk = 0; chunk <= this.currentChunk; chunk++) {
-        const text = this.entries
+        const text = this.visibleEntries()
           .filter((e) => e.chunk === chunk)
           .map((e) => e.text)
           .join("\n")
