@@ -26,3 +26,13 @@ export function threadTitle(prompt: string): string {
   if (!line) return "Claude";
   return line.length > 90 ? `${line.slice(0, 89)}…` : line;
 }
+
+/**
+ * Channels Claude never responds in (nor in their threads): #general, and
+ * #notes, which is just a place for Tom to jot things down.
+ */
+export const QUIET_CHANNELS = ["general", "notes"];
+
+export function isQuietChannel(channelName: string | undefined): boolean {
+  return !!channelName && QUIET_CHANNELS.includes(channelName.toLowerCase());
+}

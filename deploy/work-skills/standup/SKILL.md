@@ -35,42 +35,32 @@ Match this format exactly (from Tom's real updates):
 ```
 Morning all!
 Yesterday
-
-- 12351 flight timezone rendering hotfix up to app
-- 12349 flight location picker hotfix
-- 12353 flight ICAO → IATA ident switcher
-done in dev, going to hotfix up to app today
-
-- 12350 immer bug fix
-mostly done, had to park for all the hotfixes
-
+- finished work on 12153 TMS recurring tasks, attach files
+- 12365 TMS board view issues fixed and merged
+- started working on 12314 GTM flight guest info
 Today
-
-- get 12353 hot fixed up to app
-- back on with regular tickets afterwards
+- continuing with 12314
 ```
 
 ```
 Morning all!
 Friday
-
-- 12284, organising ground movement dashboard by country
-- starting 12041, work to support copying movements to clipboard
-
+- 12284 organising ground movement dashboard by country
+- starting 12041 support for copying movements to clipboard
 Today
-
-- 12268 edit BB transfers to use a dedicated data flow instead of just free text
+- 12268 edit BB transfers to use a dedicated data flow
 ```
 
 Rules:
 - Start with `Morning all!`.
 - The first heading is `Yesterday` if the covered day is the day before the standup day, otherwise the weekday name (`Friday`). The second heading is `Today`.
-- Every work line starts with `- `: ticket lines, non-ticket lines (`- PR reviews`) and Today's plans. The greeting, the two headings and the follow-up lines under a ticket have no prefix.
-- One line per ticket: **number only, no project key** (`12268`, not `PE-12268`), then a short lowercase summary of the work in Tom's words, not the Jira title pasted verbatim. Abbreviations he uses are fine (TMS, BB, PR).
-- Add a short follow-up line under a ticket only when status adds something ("done in dev, going to hotfix up to app today", "mostly done, had to park for …"). Use a blank line to separate a ticket that has a follow-up line.
-- Use a verb when it helps: "did 12251, …", "starting 12041, …", "re-picked up 11924, …", "wrapping up 12153 and getting it merged".
-- Non-ticket work gets its own line too: `- PR reviews`, `- releasing … into app`.
-- **Today** is a best guess: tickets still in progress or in review (e.g. "wrapping up 12153 and getting it merged"), anything blocked or waiting on someone ("now that Ahmad's 12260 is merged, wrap up 11924"), and `pick up something new` if nothing much is left.
+- No blank lines anywhere. Every work line starts with `- `. The greeting and the two headings have no prefix.
+- **Everything is one line.** One line per ticket, no follow-up lines underneath. Fold any status into the same line ("12365 TMS board view issues fixed and merged").
+- Ticket numbers: **number only, no project key** (`12268`, not `PE-12268`), followed by a short summary of the work in Tom's words, not the Jira title pasted verbatim. Abbreviations he uses are fine (TMS, BB, GTM, PR).
+- Treat the ticket as a noun: "finished work on 12153 ...", "continuing with 12314 ...", "started working on 12314 ...", "12365 ... fixed and merged".
+- **Yesterday ordering**: finished work first (code merged, done, fixed), and whatever he is still working on (in dev, in progress) always last. Order the rest by how finished it is.
+- Non-ticket work (`- PR reviews`) gets its own line, placed before the in-progress items.
+- **Today** is only what Tom is working on: tickets still in progress or that he'll pick up next ("continuing with 12314"). Do NOT mention releases, hotfixes going out, QA-approved or ready-to-release tickets, or getting things merged/released. That is the release managers' job. If nothing is left, `pick up something new`.
 - Keep it short: usually 2 to 5 lines per section. Leave out trivial touches like a label change or a single comment on someone else's ticket.
 
 ## 4. Reply

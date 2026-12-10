@@ -8,7 +8,7 @@ import { CommandHandler } from './commands.js';
 import type { MCPPermissionServer } from '../mcp/server.js';
 import { parseModelPrefix } from '../utils/shell.js';
 import { RunOutput } from '../claude/output.js';
-import { resolveChannel, threadTitle } from './channel-info.js';
+import { resolveChannel, threadTitle, isQuietChannel } from './channel-info.js';
 import { startsThreadPerMessage } from '../utils/channel-policy.js';
 import type { ScheduledJob } from '../scheduler/scheduler.js';
 
@@ -112,8 +112,8 @@ export class DiscordBot {
     const where = resolveChannel(message.channel);
     const channelName = where.name;
 
-    // Don't run in general channel
-    if (channelName === "general") {
+    // Don't run in #general or #notes (or their threads)
+    if (isQuietChannel(channelName)) {
       return;
     }
 

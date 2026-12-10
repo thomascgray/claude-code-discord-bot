@@ -105,6 +105,7 @@ This bot runs Claude Code sessions on different projects based on Discord channe
 - Each Discord channel maps to a folder: `BASE_FOLDER/channel-name`
 - Sessions persist per channel with automatic resume using session IDs
 - Only responds to messages from the configured `ALLOWED_USER_ID`
+- Never responds in `#general` or `#notes` (or their threads): `QUIET_CHANNELS` in `src/bot/channel-info.ts`. #notes is just Tom's notepad
 - Streams Claude Code output and updates Discord messages in real-time
 - Shows the last 3 streamed responses in each message
 - Use `/clear` slash command to reset a session

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveChannel, threadTitle } from '../../src/bot/channel-info.js';
+import { resolveChannel, threadTitle, isQuietChannel } from '../../src/bot/channel-info.js';
 import { startsThreadPerMessage } from '../../src/utils/channel-policy.js';
 
 describe('resolveChannel', () => {
@@ -35,5 +35,22 @@ describe('startsThreadPerMessage', () => {
     expect(startsThreadPerMessage('Work')).toBe(true);
     expect(startsThreadPerMessage('atomserver')).toBe(false);
     expect(startsThreadPerMessage(undefined)).toBe(false);
+  });
+});
+
+describe('isQuietChannel', () => {
+  it('ignores #general and #notes, any case', () => {
+    expect(isQuietChannel('general')).toBe(true);
+    expect(isQuietChannel('notes')).toBe(true);
+    expect(isQuietChannel('Notes')).toBe(true);
+  });
+  it('runs everywhere else', () => {
+    expect(isQuietChannel('atomserver')).toBe(false);
+    expect(isQuietChannel('readme')).toBe(false);
+    expect(isQuietChannel(undefined)).toBe(false);
+  });
+  it('covers threads in #notes, which route as their parent', () => {
+    const thread = { isThread: () => true, parent: { name: 'notes' } };
+    expect(isQuietChannel(resolveChannel(thread).name)).toBe(true);
   });
 });

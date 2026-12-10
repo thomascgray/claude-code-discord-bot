@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'url';
-import { resolveChannel } from './channel-info.js';
+import { resolveChannel, isQuietChannel } from './channel-info.js';
 import { SlashCommandBuilder, REST, Routes } from "discord.js";
 import { RunOutput } from "../claude/output.js";
 import type { ClaudeManager } from '../claude/manager.js';
@@ -127,10 +127,10 @@ export class CommandHandler {
     const where = resolveChannel(channel);
     const channelName = where.name;
 
-    // Don't run in general channel
-    if (channelName === "general") {
+    // Don't run in #general or #notes (or their threads)
+    if (isQuietChannel(channelName)) {
       await interaction.reply({
-        content: "Cannot run Claude Code in the general channel.",
+        content: `Claude doesn't run in #${channelName}.`,
         ephemeral: true,
       });
       return;
