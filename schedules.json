@@ -1,0 +1,12 @@
+[
+  {
+    "name": "standup",
+    "channel": "work",
+    "time": "09:00",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+    "timezone": "Europe/London",
+    "title": "Standup draft · {date}",
+    "prompt": "/standup Scheduled run. Today is {date} (Europe/London); write today's standup.",
+    "model": "sonnet"
+  }
+]

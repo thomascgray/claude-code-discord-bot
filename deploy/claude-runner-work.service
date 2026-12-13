@@ -1,0 +1,52 @@
+# Runs Claude for #work as the `work` user, in a sandbox:
+#  - can't see /home/tom, /mnt, /DATA, CasaOS, the bot's config or state
+#  - whole filesystem read-only except /home/work
+#  - own /tmp, no devices, no privilege escalation, other users' processes hidden
+# Only claudebot can reach its socket (tom is not in group `work`).
+# The runner itself also refuses anything but strict mode (RUNNER_STRICT=1).
+[Unit]
+Description=Claude runner for #work (work, sandboxed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=work
+Group=work
+Environment=HOME=/home/work
+Environment=PATH=/home/work/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RUNNER_SOCKET=/run/claude-runner-work/runner.sock
+Environment=RUNNER_BASE=/home/work/discord-claude-integration
+Environment=CLAUDE_BIN=/home/work/.local/bin/claude
+Environment=RUNNER_STRICT=1
+RuntimeDirectory=claude-runner-work
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/bun run /opt/claude-discord-bot/src/runner/runner.ts
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/work
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/mnt -/DATA -/media -/srv -/var/lib/casaos -/etc/claude-discord-bot -/var/lib/claude-discord-bot -/run/claude-runner-tom
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

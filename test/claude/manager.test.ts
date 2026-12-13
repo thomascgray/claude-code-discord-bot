@@ -4,7 +4,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 vi.mock('fs');
-vi.mock('child_process');
 
 // Mock bun:sqlite first
 vi.mock('bun:sqlite', () => ({
@@ -49,7 +48,7 @@ describe('ClaudeManager', () => {
     });
 
     it('should return true when active process exists', () => {
-      manager.reserveChannel('channel-1', undefined, {});
+      manager.reserveChannel('channel-1', undefined, {} as any);
       expect(manager.hasActiveProcess('channel-1')).toBe(true);
     });
   });
@@ -57,7 +56,7 @@ describe('ClaudeManager', () => {
   describe('killActiveProcess', () => {
     it('should kill process when it exists', () => {
       const mockProcess = { kill: vi.fn() };
-      manager.reserveChannel('channel-1', undefined, {});
+      manager.reserveChannel('channel-1', undefined, {} as any);
       
       // Simulate setting the process
       const channelProcesses = (manager as any).channelProcesses;
@@ -79,33 +78,32 @@ describe('ClaudeManager', () => {
   });
 
   describe('clearSession', () => {
-    it('should clear all session data', () => {
-      manager.reserveChannel('channel-1', 'session-1', {});
-      manager.setDiscordMessage('channel-1', { edit: vi.fn() });
-      
+    it('should stop the run, report it, and clear the saved session', () => {
+      const output = { fail: vi.fn() } as any;
+      manager.reserveChannel('channel-1', 'session-1', output);
+
       manager.clearSession('channel-1');
-      
+
+      expect(output.fail).toHaveBeenCalled();
       expect(manager.hasActiveProcess('channel-1')).toBe(false);
       expect(mockDb.clearSession).toHaveBeenCalledWith('channel-1');
     });
   });
 
-  describe('setDiscordMessage', () => {
-    it('should set discord message and initialize responses', () => {
-      const mockMessage = { edit: vi.fn() };
-      manager.setDiscordMessage('channel-1', mockMessage);
-      
-      const channelMessages = (manager as any).channelMessages;
-      const channelResponses = (manager as any).channelResponses;
-      
-      expect(channelMessages.get('channel-1')).toBe(mockMessage);
-      expect(channelResponses.get('channel-1')).toEqual({ embeds: [], textContent: "" });
+  describe('releaseChannel', () => {
+    it('should free the channel but keep the saved session', () => {
+      manager.reserveChannel('channel-1', 'session-1', {} as any);
+
+      manager.releaseChannel('channel-1');
+
+      expect(manager.hasActiveProcess('channel-1')).toBe(false);
+      expect(mockDb.clearSession).not.toHaveBeenCalled();
     });
   });
 
   describe('reserveChannel', () => {
     it('should reserve channel without existing process', () => {
-      const mockMessage = { edit: vi.fn() };
+      const mockMessage = { edit: vi.fn() } as any;
       manager.reserveChannel('channel-1', 'session-1', mockMessage);
       
       expect(manager.hasActiveProcess('channel-1')).toBe(true);
@@ -115,7 +113,7 @@ describe('ClaudeManager', () => {
 
     it('should kill existing process when reserving channel', () => {
       const mockExistingProcess = { kill: vi.fn() };
-      const mockMessage = { edit: vi.fn() };
+      const mockMessage = { edit: vi.fn() } as any;
       
       manager.reserveChannel('channel-1', undefined, mockMessage);
       const channelProcesses = (manager as any).channelProcesses;
@@ -148,41 +146,70 @@ describe('ClaudeManager', () => {
   });
 
   describe('runClaudeCode', () => {
-    it('should throw error when working directory does not exist', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      
-      await expect(
-        manager.runClaudeCode('channel-1', 'test-channel', 'test prompt')
-      ).rejects.toThrow('Working directory does not exist: /test/base/test-channel');
+    const runners = {
+      sockets: { home: '/run/home.sock', work: '/run/work.sock' },
+      bases: { home: '/test/base', work: '/home/work/dci' },
+    };
+    const fakeRun = () => {
+      const { EventEmitter } = require('events');
+      const p: any = new EventEmitter();
+      p.stdout = new EventEmitter(); p.stderr = new EventEmitter();
+      p.stdin = { end: vi.fn() }; p.kill = vi.fn();
+      return p;
+    };
+    const output = () => ({ start: vi.fn(), addInfo: vi.fn(), fail: vi.fn(), finish: vi.fn(() => Promise.resolve()) } as any);
+
+    it('runs home channels on the home runner with the home tools', async () => {
+      const startRun = vi.fn(fakeRun);
+      const m = new ClaudeManager('/test/base', runners, startRun);
+      m.reserveChannel('channel-1', undefined, {} as any);
+      await m.runClaudeCode('channel-1', 'atomserver', 'test prompt', 'sess', output(),
+        { channelId: 'channel-1', channelName: 'atomserver', userId: 'u', messageId: '1' });
+      expect(startRun).toHaveBeenCalledTimes(1);
+      const [runner, request] = startRun.mock.calls[0] as any;
+      expect(runner).toBe('home');
+      expect(request.channel).toBe('atomserver');
+      expect(request.prompt).toBe('test prompt');
+      expect(request.args).toContain('--resume');
+      expect(request.args).not.toContain('--permission-prompt-tool');
+      m.destroy();
     });
 
-    it('should set up process when directory exists', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true);
-      
-      const mockProcess = {
-        pid: 12345,
-        stdin: { end: vi.fn() },
-        stdout: { on: vi.fn() },
-        stderr: { on: vi.fn() },
-        on: vi.fn(),
-        kill: vi.fn()
-      };
-      
-      // Mock spawn from child_process module
-      const { spawn } = await import('child_process');
-      vi.mocked(spawn).mockReturnValue(mockProcess as any);
-      
-      manager.reserveChannel('channel-1', undefined, {});
-      
-      // Start the process and immediately resolve to avoid hanging
-      try {
-        await manager.runClaudeCode('channel-1', 'test-channel', 'test prompt');
-      } catch (error) {
-        // Expected to fail due to mocking, just checking setup
-      }
-      
-      expect(spawn).toHaveBeenCalledWith('/bin/bash', ['-c', expect.stringContaining('claude')], expect.any(Object));
-      expect(mockProcess.stdin.end).toHaveBeenCalled();
+    it('runs #work on the work runner in strict mode, passing attachments', async () => {
+      const startRun = vi.fn(fakeRun);
+      const m = new ClaudeManager('/test/base', runners, startRun);
+      m.reserveChannel('c2', undefined, {} as any);
+      const out = output();
+      await m.runClaudeCode('c2', 'work', 'check PR', undefined, out,
+        { channelId: 'c2', channelName: 'work', userId: 'u', messageId: '42' }, undefined,
+        [{ name: 'a.png', url: 'https://cdn.discordapp.com/a.png' }]);
+      const [runner, request] = startRun.mock.calls[0] as any;
+      expect(runner).toBe('work');
+      expect(request.args).toContain('--permission-prompt-tool');
+      expect(request.messageId).toBe('42');
+      expect(request.attachments).toHaveLength(1);
+      const proc = startRun.mock.results[0]!.value;
+      proc.emit('attachments', ['.attachments/42/a.png']);
+      expect(out.addInfo).toHaveBeenCalledWith(expect.stringContaining('.attachments/42/a.png'));
+      m.destroy();
+    });
+
+    it('reports a runner error to Discord', async () => {
+      const startRun = vi.fn(fakeRun);
+      const m = new ClaudeManager('/test/base', runners, startRun);
+      m.reserveChannel('c3', undefined, {} as any);
+      const out = output();
+      await m.runClaudeCode('c3', 'work', 'x', undefined, out, { channelId: 'c3', channelName: 'work', userId: 'u' });
+      startRun.mock.results[0]!.value.emit('error', new Error('Runner unavailable'));
+      expect(out.fail).toHaveBeenCalledWith(expect.stringContaining('Runner unavailable'));
+      m.destroy();
+    });
+
+    it('shows the folder on the right runner', () => {
+      const m = new ClaudeManager('/test/base', runners, vi.fn());
+      expect(m.getWorkingDir('work')).toBe('/home/work/dci/work');
+      expect(m.getWorkingDir('atomserver')).toBe('/test/base/atomserver');
+      m.destroy();
     });
   });
 

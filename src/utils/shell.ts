@@ -3,9 +3,7 @@ export function escapeShellString(str: string): string {
   return `'${str.replace(/'/g, "'\\''")}'`;
 }
 
-import * as path from 'path';
-import * as fs from 'fs';
-import * as os from 'os';
+import { isStrictChannel, STRICT_ALLOWED_TOOLS, PERMISSION_PROMPT_TOOL } from './channel-policy.js';
 
 export interface DiscordContext {
   channelId: string;
@@ -14,97 +12,65 @@ export interface DiscordContext {
   messageId?: string;
 }
 
-export function buildClaudeCommand(
-  workingDir: string,
-  prompt: string,
+export const DEFAULT_MODEL = "sonnet";
+const MODEL_PREFIX = /^\s*#(opus|sonnet|haiku)\b\s*/i;
+
+/**
+ * Strip an optional leading model override like "#opus" from a message.
+ * Returns the model alias (lowercased) if one was given, and the remaining prompt.
+ */
+export function parseModelPrefix(text: string): { model?: string; prompt: string } {
+  const match = text.match(MODEL_PREFIX);
+  if (!match) return { prompt: text };
+  return { model: match[1]!.toLowerCase(), prompt: text.slice(match[0].length) };
+}
+
+/**
+ * Arguments for `claude` (the runner adds `-p <prompt>` and runs it in the
+ * channel's folder as its own user; no shell is involved).
+ */
+export function buildClaudeArgs(
   sessionId?: string,
-  discordContext?: DiscordContext
-): string {
-  const escapedPrompt = escapeShellString(prompt);
+  discordContext?: DiscordContext,
+  model: string = DEFAULT_MODEL
+): string[] {
+  const args: string[] = [];
+  if (sessionId) args.push("--resume", sessionId);
+  args.push("--output-format", "stream-json", "--model", model, "--verbose");
 
-  const commandParts = [
-    `cd ${workingDir}`,
-    "&&",
-    "claude",
-    "--output-format",
-    "stream-json",
-    "--model",
-    "sonnet",
-    "-p",
-    escapedPrompt,
-    "--verbose",
+  if (isStrictChannel(discordContext?.channelName)) {
+    // Read-only tools pre-approved; everything else needs a ✅ in Discord.
+    args.push(
+      "--permission-mode", "manual",
+      "--allowedTools", STRICT_ALLOWED_TOOLS.join(","),
+      "--mcp-config", buildApprovalMcpConfig(discordContext!),
+      "--permission-prompt-tool", PERMISSION_PROMPT_TOOL,
+    );
+  } else {
     // Pre-approve common tools since only ALLOWED_USER_ID can trigger the bot
-    "--allowedTools",
-    "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task",
-  ];
-
-  if (sessionId) {
-    commandParts.splice(3, 0, "--resume", sessionId);
+    args.push("--allowedTools", "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task");
   }
-
-  return commandParts.join(" ");
+  return args;
 }
 
 /**
- * Create a session-specific MCP config file with hardcoded Discord context
+ * Inline MCP config pointing Claude at the bot's approval server. Claude
+ * connects over HTTP directly (the old stdio bridge, mcp-bridge.cjs, split
+ * JSON messages and failed). The channel context travels as headers and is
+ * the only context the server trusts. Inline rather than a file in /tmp,
+ * because the work runner's sandbox has a private /tmp.
  */
-function createSessionMcpConfig(discordContext?: DiscordContext): string {
-  // Generate unique session ID for this config
-  const sessionId = `claude-discord-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  const configPath = path.join(os.tmpdir(), `mcp-config-${sessionId}.json`);
-  
-  const baseDir = path.dirname(path.dirname(__dirname)); // Go up to project root
-  const bridgeScriptPath = path.join(baseDir, 'mcp-bridge.cjs');
-  
-  // Create MCP config with hardcoded environment variables
-  const mcpConfig = {
-    mcpServers: {
-      "discord-permissions": {
-        command: "node",
-        args: [bridgeScriptPath],
-        env: {
-          DISCORD_CHANNEL_ID: discordContext?.channelId || "unknown",
-          DISCORD_CHANNEL_NAME: discordContext?.channelName || "unknown", 
-          DISCORD_USER_ID: discordContext?.userId || "unknown",
-          DISCORD_MESSAGE_ID: discordContext?.messageId || ""
-        }
-      }
-    }
+export function buildApprovalMcpConfig(discordContext: DiscordContext): string {
+  const port = process.env.MCP_SERVER_PORT || "3001";
+  const headers: Record<string, string> = {
+    "X-Discord-Channel-Id": discordContext.channelId || "unknown",
+    "X-Discord-Channel-Name": discordContext.channelName || "unknown",
+    "X-Discord-User-Id": discordContext.userId || "unknown",
   };
-  
-  // Write the config file
-  fs.writeFileSync(configPath, JSON.stringify(mcpConfig, null, 2));
-  
-  console.log(`Created session MCP config: ${configPath}`);
-  console.log(`Discord context: ${JSON.stringify(discordContext)}`);
-  
-  // Clean up old session config files (older than 1 hour)
-  cleanupOldSessionConfigs();
-  
-  return configPath;
-}
-
-/**
- * Clean up old session MCP config files from /tmp
- */
-function cleanupOldSessionConfigs(): void {
-  try {
-    const tmpDir = os.tmpdir();
-    const files = fs.readdirSync(tmpDir);
-    const oneHourAgo = Date.now() - (60 * 60 * 1000); // 1 hour in milliseconds
-    
-    for (const file of files) {
-      if (file.startsWith('mcp-config-claude-discord-') && file.endsWith('.json')) {
-        const filePath = path.join(tmpDir, file);
-        const stats = fs.statSync(filePath);
-        
-        if (stats.mtime.getTime() < oneHourAgo) {
-          fs.unlinkSync(filePath);
-          console.log(`Cleaned up old MCP config: ${filePath}`);
-        }
-      }
-    }
-  } catch (error) {
-    console.error('Error cleaning up old MCP configs:', error);
-  }
+  if (discordContext.messageId) headers["X-Discord-Message-Id"] = discordContext.messageId;
+  return JSON.stringify({
+    mcpServers: {
+      "discord-permissions": { type: "http", url: `http://127.0.0.1:${port}/mcp`, headers },
+    },
+  });
 }

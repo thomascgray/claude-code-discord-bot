@@ -1,0 +1,17 @@
+[
+  {
+    "name": "task",
+    "description": "Work with Claude on implementing a task",
+    "requiresPrompt": true
+  },
+  {
+    "name": "spec",
+    "description": "Work with Claude to define a spec",
+    "requiresPrompt": true
+  },
+  {
+    "name": "memory-add",
+    "description": "Add or update project memory files",
+    "requiresPrompt": true
+  }
+]

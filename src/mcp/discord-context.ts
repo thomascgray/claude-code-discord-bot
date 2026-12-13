@@ -15,6 +15,8 @@ export interface PendingApproval {
   timeout: NodeJS.Timeout;
   discordMessage?: any; // The approval message sent to Discord
   createdAt: Date;
+  strict?: boolean; // Strict channel: deny on any failure/timeout, show full input
+  timeoutMs?: number;
 }
 
 export function generateRequestId(): string {

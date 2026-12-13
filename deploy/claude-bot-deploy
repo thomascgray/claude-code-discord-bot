@@ -1,0 +1,73 @@
+#!/bin/bash
+# Copy the bot code from tom's checkout into /opt/claude-discord-bot (root-owned,
+# so neither tom nor work can change what claudebot and the work runner run),
+# then restart the services.
+#
+# This is the one moment code crosses from tom's side into the bot, so it
+# shows you what changed and asks first. Installed to /usr/local/sbin by
+# setup-isolation.sh. Usage: sudo claude-bot-deploy [--yes]
+set -euo pipefail
+
+SRC=/home/tom/claude-code-discord-bot
+DST=/opt/claude-discord-bot
+ITEMS=(src package.json bun.lock commands.json schedules.json tsconfig.json node_modules)
+# Skills for the #work channel. Installed root-owned (work can read, not change
+# them), because scheduled jobs run them unattended with work credentials.
+WORK_SKILLS_SRC=$SRC/deploy/work-skills
+WORK_SKILLS_DST=/home/work/discord-claude-integration/work/.claude/skills
+
+[[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
+command -v rsync >/dev/null || { echo "rsync is required (apt install rsync)." >&2; exit 1; }
+
+mkdir -p "$DST"
+echo "== Changes from $SRC to $DST (src, commands.json, schedules.json, package files):"
+changes=$(diff -r --brief "$DST/src" "$SRC/src" 2>&1 || true)
+for f in package.json bun.lock commands.json schedules.json tsconfig.json; do
+  cmp -s "$DST/$f" "$SRC/$f" 2>/dev/null || changes+=$'\n'"Changed: $f"
+done
+if [[ -z "${changes//[$'\n ']/}" ]]; then
+  echo "   (no source changes)"
+else
+  echo "$changes" | sed 's/^/   /'
+  echo
+  echo "   Full diff: diff -ru $DST/src $SRC/src | less"
+fi
+if [[ -d "$WORK_SKILLS_SRC" ]]; then
+  for d in "$WORK_SKILLS_SRC"/*/; do
+    name=$(basename "$d")
+    if ! diff -r -q "$WORK_SKILLS_DST/$name" "$d" >/dev/null 2>&1; then
+      echo "   Changed: #work skill '$name' (diff -ru $WORK_SKILLS_DST/$name $d)"
+    fi
+  done
+fi
+echo "   Git: $(git -C "$SRC" log -1 --format='%h %s' 2>/dev/null || echo '?') $( [[ -n "$(git -C "$SRC" status --porcelain 2>/dev/null)" ]] && echo '(+ uncommitted changes)')"
+echo
+
+if [[ "${1:-}" != "--yes" ]]; then
+  read -r -p "Deploy this and restart the bot and runners (in-progress runs are stopped)? [y/N] " ok
+  [[ "$ok" == [yY] ]] || { echo "Not deployed."; exit 1; }
+fi
+
+# --copy-links: never carry a symlink pointing back into tom's home.
+rsync -a --delete --copy-links --chown=root:root --chmod=D755,F644 \
+  "${ITEMS[@]/#/$SRC/}" "$DST/"
+chmod -R go-w "$DST"
+
+# #work skills: the folders above .claude/skills stay work's own; each skill
+# folder we ship is replaced as a whole. Skills not in the repo are left alone.
+if [[ -d "$WORK_SKILLS_SRC" ]]; then
+  WORK_CH=$(dirname "$(dirname "$WORK_SKILLS_DST")")
+  [[ -d "$WORK_CH" ]] || { echo "Missing $WORK_CH; run setup-isolation.sh first." >&2; exit 1; }
+  install -d -o work -g work -m 755 "$WORK_CH/.claude" "$WORK_SKILLS_DST"
+  for d in "$WORK_SKILLS_SRC"/*/; do
+    rsync -a --delete --copy-links --chown=root:root --chmod=D755,F644 "$d" "$WORK_SKILLS_DST/$(basename "$d")/"
+  done
+fi
+
+systemctl restart claude-runner-tom claude-runner-work
+systemctl restart claude-discord-bot
+sleep 3
+for u in claude-runner-tom claude-runner-work claude-discord-bot; do
+  printf '   %-22s %s\n' "$u" "$(systemctl is-active "$u")"
+done
+echo "Deployed. Logs: journalctl -u claude-discord-bot -u claude-runner-tom -u claude-runner-work -f"

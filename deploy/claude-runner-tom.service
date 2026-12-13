@@ -1,0 +1,24 @@
+# Runs Claude for the home channels (#atomserver, #housekeeper, ...) as tom,
+# exactly as the bot used to. Only claudebot can reach its socket.
+[Unit]
+Description=Claude runner for home channels (tom)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tom
+Group=tom
+Environment=HOME=/home/tom
+Environment=PATH=/home/tom/.local/bin:/home/tom/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RUNNER_SOCKET=/run/claude-runner-tom/runner.sock
+Environment=RUNNER_BASE=/home/tom/discord-claude-integration
+Environment=CLAUDE_BIN=/home/tom/.local/bin/claude
+RuntimeDirectory=claude-runner-tom
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/bun run /opt/claude-discord-bot/src/runner/runner.ts
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
